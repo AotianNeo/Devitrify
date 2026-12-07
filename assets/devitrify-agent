@@ -1,59 +1,251 @@
 #!/bin/sh
 # Unified Devitrify + Launchpad Revived login agent.
-# 1. Applies the 33pt Solarium menu bar height in WindowServer and sets DYLD_INSERT_LIBRARIES.
-# 2. Restores /Applications/Launchpad.app if deleted by a macOS update and launches the
-#    Launchpad-capable Dock with DynamicDesktop & WindowManager shims.
-# 3. Live-injects DevitrifyCore.dylib into any apps or system UI agents that started before
-#    DYLD_INSERT_LIBRARIES took effect, without restarting them.
+# 1. Validates installation and sets DYLD_INSERT_LIBRARIES.
+# 2. Applies the 33pt Solarium menu bar height in WindowServer (with crash circuit breaker).
+# 3. Atomically self-heals /Applications/Launchpad.app if removed by a macOS update.
+# 4. Live-injects DevitrifyCore.dylib into already-running GUI apps and launches the
+#    Launchpad-capable Dock with DynamicDesktop & WindowManager shims (with fallback).
 
-INSTALL_DIR=/Users/Shared/.devitrify
+set -u
+
+INSTALL_DIR=${DEVITRIFY_INSTALL_DIR:-/Users/Shared/.devitrify}
+APPLICATIONS_DIR=${DEVITRIFY_APPLICATIONS_DIR:-/Applications}
+SYSTEM_LAUNCHAGENTS_DIR=${DEVITRIFY_SYSTEM_LAUNCHAGENTS_DIR:-/System/Library/LaunchAgents}
+FEATURE_FLAGS=${DEVITRIFY_FEATURE_FLAGS:-/Library/Preferences/FeatureFlags/Domain/SwiftUI.plist}
+LEGACY_DIR=${DEVITRIFY_LEGACY_DIR:-/Users/Shared/.launchpad}
+# Compatibility: honor Ammonia's BackToCatalinaDock tweak if installed alongside Devitrify.
+AMMONIA_DOCK_TWEAK=${DEVITRIFY_AMMONIA_DOCK_TWEAK:-/private/var/ammonia/core/tweaks/libBackToCatalinaDock.dylib}
+USER_CACHE_DIR=${DEVITRIFY_USER_CACHE_DIR:-$HOME/Library/Caches/com.devitrify}
+USER_DOCK_PLIST=${DEVITRIFY_USER_DOCK_PLIST:-$USER_CACHE_DIR/com.apple.Dock.plist}
+LOCK_DIR=${DEVITRIFY_AGENT_LOCK_DIR:-$USER_CACHE_DIR/agent.lock}
+DONE_MARKER=${DEVITRIFY_AGENT_DONE_MARKER:-$USER_CACHE_DIR/agent.done}
+MENUBAR_CRASH_FILE="$USER_CACHE_DIR/menubar-crash-count"
+
+SYSCTL_BIN=/usr/sbin/sysctl
+LAUNCHCTL_BIN=/bin/launchctl
+PGREP_BIN=/usr/bin/pgrep
+SLEEP_BIN=/bin/sleep
+CP_BIN=/bin/cp
+MV_BIN=/bin/mv
+XATTR_BIN=/usr/bin/xattr
+PLUTIL_BIN=/usr/bin/plutil
+DEFAULTS_BIN=/usr/bin/defaults
+GREP_BIN=/usr/bin/grep
+SW_VERS_BIN=/usr/bin/sw_vers
+CUT_BIN=/usr/bin/cut
+LOGGER_BIN=/usr/bin/logger
+ENV_BIN=/usr/bin/env
+if [ -n "${DEVITRIFY_TOOL_DIR:-}" ]; then
+    [ -x "$DEVITRIFY_TOOL_DIR/sysctl" ] && SYSCTL_BIN="$DEVITRIFY_TOOL_DIR/sysctl"
+    [ -x "$DEVITRIFY_TOOL_DIR/launchctl" ] && LAUNCHCTL_BIN="$DEVITRIFY_TOOL_DIR/launchctl"
+    [ -x "$DEVITRIFY_TOOL_DIR/pgrep" ] && PGREP_BIN="$DEVITRIFY_TOOL_DIR/pgrep"
+    [ -x "$DEVITRIFY_TOOL_DIR/sleep" ] && SLEEP_BIN="$DEVITRIFY_TOOL_DIR/sleep"
+    [ -x "$DEVITRIFY_TOOL_DIR/cp" ] && CP_BIN="$DEVITRIFY_TOOL_DIR/cp"
+    [ -x "$DEVITRIFY_TOOL_DIR/mv" ] && MV_BIN="$DEVITRIFY_TOOL_DIR/mv"
+    [ -x "$DEVITRIFY_TOOL_DIR/xattr" ] && XATTR_BIN="$DEVITRIFY_TOOL_DIR/xattr"
+    [ -x "$DEVITRIFY_TOOL_DIR/plutil" ] && PLUTIL_BIN="$DEVITRIFY_TOOL_DIR/plutil"
+    [ -x "$DEVITRIFY_TOOL_DIR/defaults" ] && DEFAULTS_BIN="$DEVITRIFY_TOOL_DIR/defaults"
+    [ -x "$DEVITRIFY_TOOL_DIR/grep" ] && GREP_BIN="$DEVITRIFY_TOOL_DIR/grep"
+    [ -x "$DEVITRIFY_TOOL_DIR/sw_vers" ] && SW_VERS_BIN="$DEVITRIFY_TOOL_DIR/sw_vers"
+    [ -x "$DEVITRIFY_TOOL_DIR/cut" ] && CUT_BIN="$DEVITRIFY_TOOL_DIR/cut"
+    [ -x "$DEVITRIFY_TOOL_DIR/logger" ] && LOGGER_BIN="$DEVITRIFY_TOOL_DIR/logger"
+    [ -x "$DEVITRIFY_TOOL_DIR/env" ] && ENV_BIN="$DEVITRIFY_TOOL_DIR/env"
+fi
+
+log_err() {
+    "$LOGGER_BIN" -t devitrify-agent "$1" 2>/dev/null || true
+}
 
 # Safe Mode auto-disable check
-if [ "$(/usr/sbin/sysctl -n kern.safeboot 2>/dev/null)" = "1" ]; then
-    /bin/launchctl unsetenv DYLD_INSERT_LIBRARIES 2>/dev/null || true
+if [ "$("$SYSCTL_BIN" -n kern.safeboot 2>/dev/null)" = "1" ]; then
+    "$LAUNCHCTL_BIN" unsetenv DYLD_INSERT_LIBRARIES 2>/dev/null || true
     exit 0
 fi
 
-/bin/launchctl setenv DYLD_INSERT_LIBRARIES "$INSTALL_DIR/libDevitrify.dylib"
+mkdir -p "$USER_CACHE_DIR" 2>/dev/null || true
 
-if [ -x "$INSTALL_DIR/devitrify-menubar" ]; then
-    ws_before=$(/usr/bin/pgrep -x WindowServer)
-    "$INSTALL_DIR/devitrify-menubar" >/dev/null 2>&1
-    /bin/sleep 0.5
-    ws_after=$(/usr/bin/pgrep -x WindowServer)
-    if [ -z "$ws_after" ] || [ "$ws_before" != "$ws_after" ]; then
-        /bin/sleep 1.5
-        "$INSTALL_DIR/devitrify-menubar" >/dev/null 2>&1
+# Atomic re-entrancy lock (prevents overlapping agent runs and coordinates with devitrify installer)
+if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+    lock_pid=""
+    [ -f "$LOCK_DIR/pid" ] && lock_pid=$(cat "$LOCK_DIR/pid" 2>/dev/null || true)
+    if [ -n "$lock_pid" ] && kill -0 "$lock_pid" 2>/dev/null; then
+        log_err "Another devitrify-agent instance (pid $lock_pid) is already running; exiting."
+        exit 0
+    fi
+    rm -rf "$LOCK_DIR" 2>/dev/null || true
+    if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+        log_err "Could not acquire agent lock at $LOCK_DIR; exiting."
+        exit 0
+    fi
+fi
+printf '%s\n' "$$" > "$LOCK_DIR/pid" 2>/dev/null || true
+cleanup_lock() {
+    rm -rf "$LOCK_DIR" 2>/dev/null || true
+}
+trap cleanup_lock EXIT INT TERM HUP
+
+# Refuse to export DYLD_INSERT_LIBRARIES if the loader binary is missing or a symlink
+if [ ! -f "$INSTALL_DIR/libDevitrify.dylib" ] || [ -L "$INSTALL_DIR/libDevitrify.dylib" ]; then
+    log_err "libDevitrify.dylib missing or symlink at $INSTALL_DIR/libDevitrify.dylib; unsetting DYLD_INSERT_LIBRARIES."
+    "$LAUNCHCTL_BIN" unsetenv DYLD_INSERT_LIBRARIES 2>/dev/null || true
+    exit 1
+fi
+
+"$LAUNCHCTL_BIN" setenv DYLD_INSERT_LIBRARIES "$INSTALL_DIR/libDevitrify.dylib"
+
+# Apply 33pt menu bar height with exit-code check and WindowServer crash-loop circuit breaker
+if [ -x "$INSTALL_DIR/devitrify-menubar" ] && [ ! -L "$INSTALL_DIR/devitrify-menubar" ]; then
+    crash_count=0
+    if [ -f "$MENUBAR_CRASH_FILE" ]; then
+        raw_count=$(cat "$MENUBAR_CRASH_FILE" 2>/dev/null || true)
+        case "$raw_count" in
+            ''|*[!0-9]*) crash_count=0 ;;
+            *) crash_count="$raw_count" ;;
+        esac
+    fi
+    if [ "$crash_count" -ge 2 ]; then
+        log_err "devitrify-menubar circuit breaker open (count=$crash_count); skipping menu bar patch."
+    else
+        ws_before=$("$PGREP_BIN" -x WindowServer 2>/dev/null || true)
+        mb_rc=0
+        "$ENV_BIN" -u DYLD_INSERT_LIBRARIES "$INSTALL_DIR/devitrify-menubar" >/dev/null 2>&1 || mb_rc=$?
+        "$SLEEP_BIN" 0.5
+        ws_after=$("$PGREP_BIN" -x WindowServer 2>/dev/null || true)
+        if [ "$mb_rc" -ne 0 ]; then
+            crash_count=$((crash_count + 1))
+            printf '%s\n' "$crash_count" > "$MENUBAR_CRASH_FILE" 2>/dev/null || true
+            log_err "devitrify-menubar exited with status $mb_rc (crash_count=$crash_count)."
+        elif [ -z "$ws_after" ] || [ "$ws_before" != "$ws_after" ]; then
+            crash_count=$((crash_count + 1))
+            printf '%s\n' "$crash_count" > "$MENUBAR_CRASH_FILE" 2>/dev/null || true
+            if [ "$crash_count" -lt 2 ]; then
+                "$SLEEP_BIN" 1.5
+                mb_rc2=0
+                "$ENV_BIN" -u DYLD_INSERT_LIBRARIES "$INSTALL_DIR/devitrify-menubar" >/dev/null 2>&1 || mb_rc2=$?
+                ws_retry=$("$PGREP_BIN" -x WindowServer 2>/dev/null || true)
+                if [ "$mb_rc2" -eq 0 ] && [ -n "$ws_retry" ]; then
+                    rm -f "$MENUBAR_CRASH_FILE" 2>/dev/null || true
+                else
+                    log_err "devitrify-menubar retry failed (rc=$mb_rc2, ws_pid=${ws_retry:-none})."
+                fi
+            else
+                log_err "WindowServer restarted after devitrify-menubar; circuit breaker tripped (count=$crash_count)."
+            fi
+        else
+            rm -f "$MENUBAR_CRASH_FILE" 2>/dev/null || true
+        fi
     fi
 fi
 
-# Self-heal /Applications/Launchpad.app if a macOS update removed it
-if [ ! -d /Applications/Launchpad.app ] && [ -d "$INSTALL_DIR/Launchpad.app" ]; then
-    /bin/cp -R "$INSTALL_DIR/Launchpad.app" /Applications/Launchpad.app
-    /usr/bin/xattr -cr /Applications/Launchpad.app 2>/dev/null || true
+# Atomically self-heal /Applications/Launchpad.app if a macOS update removed it
+if [ ! -e "$APPLICATIONS_DIR/Launchpad.app" ] && [ ! -L "$APPLICATIONS_DIR/Launchpad.app" ] && \
+   [ -d "$INSTALL_DIR/Launchpad.app" ] && [ ! -L "$INSTALL_DIR/Launchpad.app" ]; then
+    lp_tmp="$APPLICATIONS_DIR/.Launchpad.app.tmp.$$"
+    rm -rf "$lp_tmp" 2>/dev/null || true
+    if "$CP_BIN" -R "$INSTALL_DIR/Launchpad.app" "$lp_tmp" 2>/dev/null; then
+        "$XATTR_BIN" -cr "$lp_tmp" 2>/dev/null || true
+        if ! "$MV_BIN" -f "$lp_tmp" "$APPLICATIONS_DIR/Launchpad.app" 2>/dev/null; then
+            rm -rf "$lp_tmp" 2>/dev/null || true
+            log_err "Failed to move self-healed Launchpad.app into $APPLICATIONS_DIR."
+        fi
+    else
+        rm -rf "$lp_tmp" 2>/dev/null || true
+        log_err "Failed to copy Launchpad.app into $APPLICATIONS_DIR."
+    fi
 fi
 
 if [ -x "$INSTALL_DIR/devitrify-reload" ]; then
-    "$INSTALL_DIR/devitrify-reload" --login >/dev/null 2>&1
+    if ! "$ENV_BIN" -u DYLD_INSERT_LIBRARIES "$INSTALL_DIR/devitrify-reload" --login >/dev/null 2>&1; then
+        log_err "devitrify-reload --login exited with non-zero status."
+    fi
 fi
 
 # Start the Launchpad-enabled Dock with DynamicDesktop and WindowManager shims
-if [ -x "$INSTALL_DIR/Dock.app/Contents/MacOS/Dock" ]; then
-    /bin/cp /System/Library/LaunchAgents/com.apple.Dock.plist "$INSTALL_DIR/com.apple.Dock.plist"
-    /usr/bin/plutil -replace EnvironmentVariables -xml "<dict/>" "$INSTALL_DIR/com.apple.Dock.plist"
-    if /usr/bin/defaults read /Library/Preferences/FeatureFlags/Domain/SwiftUI.plist Solarium 2>/dev/null | /usr/bin/grep -q "Enabled = 0" || \
-       [ -f /private/var/ammonia/core/tweaks/libBackToCatalinaDock.dylib ]; then
-        /usr/bin/plutil -replace EnvironmentVariables.FEATUREFLAGS_DISABLED -string "SwiftUI/Solarium" "$INSTALL_DIR/com.apple.Dock.plist"
+if [ -x "$INSTALL_DIR/Dock.app/Contents/MacOS/Dock" ] && [ ! -L "$INSTALL_DIR/Dock.app" ]; then
+    dock_ready=1
+    macos_major=$("$SW_VERS_BIN" -productVersion 2>/dev/null | "$CUT_BIN" -d '.' -f 1)
+    case "$macos_major" in
+        ''|*[!0-9]*)
+            log_err "Unable to parse numeric macOS major version ($macos_major); skipping custom Dock."
+            dock_ready=0
+            ;;
+    esac
+    if [ "$dock_ready" -eq 1 ] && [ "$macos_major" -ge 27 ]; then
+        if [ ! -f "$INSTALL_DIR/Frameworks/WindowManagerShim.dylib" ] || \
+           [ ! -d "$INSTALL_DIR/Frameworks/DynamicDesktop.framework" ]; then
+            log_err "Missing macOS 27 Dock shims in $INSTALL_DIR/Frameworks; skipping custom Dock."
+            dock_ready=0
+        fi
     fi
-    macos_major=$(/usr/bin/sw_vers -productVersion | /usr/bin/cut -d '.' -f 1)
-    if [ "$macos_major" -ge 27 ]; then
-        /usr/bin/plutil -replace EnvironmentVariables.DYLD_FRAMEWORK_PATH -string "$INSTALL_DIR/Frameworks" "$INSTALL_DIR/com.apple.Dock.plist"
-    fi
-    /usr/bin/plutil -replace Program -string "$INSTALL_DIR/Dock.app/Contents/MacOS/Dock" "$INSTALL_DIR/com.apple.Dock.plist"
 
-    /bin/launchctl unload /Users/Shared/.launchpad/com.apple.Dock.plist >/dev/null 2>&1 || true
-    /bin/launchctl unload "$INSTALL_DIR/com.apple.Dock.plist" >/dev/null 2>&1 || true
-    /bin/launchctl load "$INSTALL_DIR/com.apple.Dock.plist"
-    /bin/launchctl start com.apple.Dock.agent
+    if [ "$dock_ready" -eq 1 ]; then
+        dock_plist_dir=$(dirname "$USER_DOCK_PLIST")
+        mkdir -p "$dock_plist_dir" 2>/dev/null || true
+        dock_tmp="${USER_DOCK_PLIST}.tmp.$$"
+        rm -f "$dock_tmp" 2>/dev/null || true
+
+        stage_ok=1
+        if ! "$CP_BIN" "$SYSTEM_LAUNCHAGENTS_DIR/com.apple.Dock.plist" "$dock_tmp" 2>/dev/null; then
+            log_err "Failed to copy $SYSTEM_LAUNCHAGENTS_DIR/com.apple.Dock.plist."
+            stage_ok=0
+        fi
+
+        # Preserve any existing EnvironmentVariables dictionary from Apple's Dock plist
+        if [ "$stage_ok" -eq 1 ]; then
+            if ! "$PLUTIL_BIN" -extract EnvironmentVariables xml1 -o - "$dock_tmp" >/dev/null 2>&1; then
+                if ! "$PLUTIL_BIN" -insert EnvironmentVariables -xml "<dict/>" "$dock_tmp" >/dev/null 2>&1; then
+                    log_err "Failed to insert EnvironmentVariables into staged Dock plist."
+                    stage_ok=0
+                fi
+            fi
+        fi
+
+        if [ "$stage_ok" -eq 1 ]; then
+            if "$DEFAULTS_BIN" read "$FEATURE_FLAGS" Solarium 2>/dev/null | "$GREP_BIN" -q "Enabled = 0" || \
+               [ -f "$AMMONIA_DOCK_TWEAK" ]; then
+                if ! "$PLUTIL_BIN" -replace EnvironmentVariables.FEATUREFLAGS_DISABLED -string "SwiftUI/Solarium" "$dock_tmp" >/dev/null 2>&1; then
+                    log_err "Failed to set FEATUREFLAGS_DISABLED in staged Dock plist."
+                    stage_ok=0
+                fi
+            fi
+        fi
+
+        if [ "$stage_ok" -eq 1 ] && [ "$macos_major" -ge 27 ]; then
+            if ! "$PLUTIL_BIN" -replace EnvironmentVariables.DYLD_FRAMEWORK_PATH -string "$INSTALL_DIR/Frameworks" "$dock_tmp" >/dev/null 2>&1; then
+                log_err "Failed to set DYLD_FRAMEWORK_PATH in staged Dock plist."
+                stage_ok=0
+            fi
+        fi
+
+        if [ "$stage_ok" -eq 1 ]; then
+            if ! "$PLUTIL_BIN" -replace Program -string "$INSTALL_DIR/Dock.app/Contents/MacOS/Dock" "$dock_tmp" >/dev/null 2>&1; then
+                log_err "Failed to set Program in staged Dock plist."
+                stage_ok=0
+            fi
+        fi
+
+        if [ "$stage_ok" -eq 1 ]; then
+            if ! "$PLUTIL_BIN" -lint "$dock_tmp" >/dev/null 2>&1; then
+                log_err "Staged Dock plist failed plutil -lint; keeping stock system Dock."
+                stage_ok=0
+            fi
+        fi
+
+        if [ "$stage_ok" -eq 1 ] && "$MV_BIN" -f "$dock_tmp" "$USER_DOCK_PLIST" 2>/dev/null; then
+            "$LAUNCHCTL_BIN" unload "$LEGACY_DIR/com.apple.Dock.plist" >/dev/null 2>&1 || true
+            "$LAUNCHCTL_BIN" unload "$INSTALL_DIR/com.apple.Dock.plist" >/dev/null 2>&1 || true
+            "$LAUNCHCTL_BIN" unload "$USER_DOCK_PLIST" >/dev/null 2>&1 || true
+            if "$LAUNCHCTL_BIN" load "$USER_DOCK_PLIST" >/dev/null 2>&1; then
+                "$LAUNCHCTL_BIN" start com.apple.Dock.agent >/dev/null 2>&1 || true
+            else
+                log_err "Failed to load $USER_DOCK_PLIST; falling back to system Dock."
+                "$LAUNCHCTL_BIN" load "$SYSTEM_LAUNCHAGENTS_DIR/com.apple.Dock.plist" >/dev/null 2>&1 || true
+                "$LAUNCHCTL_BIN" start com.apple.Dock.agent >/dev/null 2>&1 || true
+            fi
+        else
+            rm -f "$dock_tmp" 2>/dev/null || true
+        fi
+    fi
 fi
 
+printf '%s\n' "$$" > "$DONE_MARKER" 2>/dev/null || true

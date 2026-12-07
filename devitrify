@@ -1,55 +1,183 @@
 #!/bin/sh
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-cd "$SCRIPT_DIR"
+set -u
+unset DYLD_INSERT_LIBRARIES
 
-INSTALL_DIR=/Users/Shared/.devitrify
-AGENT_PLIST=~/Library/LaunchAgents/com.devitrify.agent.plist
-LEGACY_LAUNCHPAD_PLIST=~/Library/LaunchAgents/com.launchpad.agent.plist
-FEATURE_FLAGS=/Library/Preferences/FeatureFlags/Domain/SwiftUI.plist
+SCRIPT_PATH="$0"
+while [ -L "$SCRIPT_PATH" ]; do
+    link_target=$(readlink "$SCRIPT_PATH") || break
+    case "$link_target" in
+        /*) SCRIPT_PATH="$link_target" ;;
+        *) SCRIPT_PATH="$(dirname "$SCRIPT_PATH")/$link_target" ;;
+    esac
+done
+SCRIPT_DIR=$(cd "$(dirname "$SCRIPT_PATH")" && pwd) || exit 1
+cd "$SCRIPT_DIR" || exit 1
 
-macos_version=$(sw_vers -productVersion | cut -d '.' -f 1)
-if [ "$macos_version" -lt 26 ] || [ "$macos_version" -gt 27 ]; then
-    echo "This utility only supports macOS 26 and macOS 27."
+INSTALL_DIR=${DEVITRIFY_INSTALL_DIR:-/Users/Shared/.devitrify}
+AGENT_PLIST=${DEVITRIFY_AGENT_PLIST:-$HOME/Library/LaunchAgents/com.devitrify.agent.plist}
+LEGACY_LAUNCHPAD_PLIST=${DEVITRIFY_LEGACY_LAUNCHPAD_PLIST:-$HOME/Library/LaunchAgents/com.launchpad.agent.plist}
+FEATURE_FLAGS=${DEVITRIFY_FEATURE_FLAGS:-/Library/Preferences/FeatureFlags/Domain/SwiftUI.plist}
+APPLICATIONS_DIR=${DEVITRIFY_APPLICATIONS_DIR:-/Applications}
+SYSTEM_LAUNCHAGENTS_DIR=${DEVITRIFY_SYSTEM_LAUNCHAGENTS_DIR:-/System/Library/LaunchAgents}
+LEGACY_DIR=${DEVITRIFY_LEGACY_DIR:-/Users/Shared/.launchpad}
+USER_CACHE_DIR=${DEVITRIFY_USER_CACHE_DIR:-$HOME/Library/Caches/com.devitrify}
+USER_DOCK_PLIST=${DEVITRIFY_USER_DOCK_PLIST:-$USER_CACHE_DIR/com.apple.Dock.plist}
+LOCK_DIR=${DEVITRIFY_AGENT_LOCK_DIR:-$USER_CACHE_DIR/agent.lock}
+DONE_MARKER=${DEVITRIFY_AGENT_DONE_MARKER:-$USER_CACHE_DIR/agent.done}
+TTY_DEV=${DEVITRIFY_TTY:-/dev/tty}
+
+SYSCTL_BIN=/usr/sbin/sysctl
+PGREP_BIN=/usr/bin/pgrep
+UNAME_BIN=/usr/bin/uname
+ID_BIN=/usr/bin/id
+STAT_BIN=/usr/bin/stat
+KILLALL_BIN=/usr/bin/killall
+if [ -n "${DEVITRIFY_TOOL_DIR:-}" ]; then
+    [ -x "$DEVITRIFY_TOOL_DIR/sysctl" ] && SYSCTL_BIN="$DEVITRIFY_TOOL_DIR/sysctl"
+    [ -x "$DEVITRIFY_TOOL_DIR/pgrep" ] && PGREP_BIN="$DEVITRIFY_TOOL_DIR/pgrep"
+    [ -x "$DEVITRIFY_TOOL_DIR/uname" ] && UNAME_BIN="$DEVITRIFY_TOOL_DIR/uname"
+    [ -x "$DEVITRIFY_TOOL_DIR/id" ] && ID_BIN="$DEVITRIFY_TOOL_DIR/id"
+    [ -x "$DEVITRIFY_TOOL_DIR/stat" ] && STAT_BIN="$DEVITRIFY_TOOL_DIR/stat"
+    [ -x "$DEVITRIFY_TOOL_DIR/killall" ] && KILLALL_BIN="$DEVITRIFY_TOOL_DIR/killall"
+fi
+
+TRASH_SEQ=0
+
+move_to_trash() {
+    src="$1"
+    norm="$src"
+    while [ "${norm%/}" != "$norm" ]; do
+        norm="${norm%/}"
+    done
+    case "$norm" in
+        ''|/|//*|.|..|*/.|*/..|*/./*|*/../*)
+            printf 'Error: refusing to remove unsafe path: %s\n' "$src" >&2
+            return 1
+            ;;
+        /?*/?*) ;;
+        *)
+            printf 'Error: refusing to remove unsafe path: %s\n' "$src" >&2
+            return 1
+            ;;
+    esac
+    [ -e "$src" ] || [ -L "$src" ] || return 0
+
+    trash_dir="$HOME/.Trash"
+    if [ -n "${HOME:-}" ] && [ -d "$trash_dir" ] && [ -w "$trash_dir" ]; then
+        base=$(basename "$src")
+        ts=$(date +%s)
+        TRASH_SEQ=$((TRASH_SEQ + 1))
+        dst="$trash_dir/${base}.${ts}.$$.${TRASH_SEQ}"
+        if mv -f "$src" "$dst" 2>/dev/null; then
+            return 0
+        fi
+    fi
+    rm -rf "$src"
+}
+
+prompt_tty() {
+    printf '%s' "$1" >&2
+    IFS= read -r response <"$TTY_DEV"
+}
+
+validate_install_dir() {
+    if [ -L "$INSTALL_DIR" ]; then
+        printf 'Error: %s must not be a symbolic link.\n' "$INSTALL_DIR" >&2
+        exit 1
+    fi
+    if [ -e "$INSTALL_DIR" ]; then
+        if [ ! -d "$INSTALL_DIR" ]; then
+            printf 'Error: %s exists and is not a directory.\n' "$INSTALL_DIR" >&2
+            exit 1
+        fi
+        cur_uid=$("$ID_BIN" -u)
+        dir_uid=$("$STAT_BIN" -f '%u' "$INSTALL_DIR" 2>/dev/null || true)
+        if [ "$dir_uid" != "$cur_uid" ]; then
+            printf 'Error: %s is owned by uid %s, expected current user uid %s.\n' "$INSTALL_DIR" "${dir_uid:-unknown}" "$cur_uid" >&2
+            exit 1
+        fi
+    fi
+}
+
+arch=$("$UNAME_BIN" -m 2>/dev/null || true)
+if [ "$arch" != "arm64" ]; then
+    echo "Devitrify only supports Apple Silicon (arm64) Macs."
     exit 1
 fi
 
-if [ "$(/usr/sbin/sysctl -n kern.safeboot 2>/dev/null)" = "1" ]; then
+macos_version=$(sw_vers -productVersion 2>/dev/null | cut -d '.' -f 1)
+case "$macos_version" in
+    26|27) ;;
+    *)
+        echo "This utility only supports macOS 26 and macOS 27."
+        exit 1
+        ;;
+esac
+
+if [ "$("$SYSCTL_BIN" -n kern.safeboot 2>/dev/null)" = "1" ]; then
     echo "macOS is currently running in Safe Mode. Devitrify is disabled."
     exit 0
 fi
 
-if [ -f "$INSTALL_DIR/DevitrifyCore.dylib" ]; then
+if [ -f "$INSTALL_DIR/DevitrifyCore.dylib" ] || [ -f "$INSTALL_DIR/libDevitrify.dylib" ] || [ -f "$AGENT_PLIST" ]; then
     printf "It appears that you have installed Devitrify + Launchpad.\n"
-    read -r -p "Do you want to uninstall it and restore system defaults? [Y/n] " response </dev/tty || exit 1
+    prompt_tty "Do you want to uninstall it and restore system defaults? [Y/n] " || exit 1
     case "$response" in
         [nN][oO]|[nN])
             printf "Reinstalling Devitrify + Launchpad...\n"
             ;;
         *)
             if [ -x "$INSTALL_DIR/devitrify-reload" ]; then
-                "$INSTALL_DIR/devitrify-reload" --disable > /dev/null 2>&1
+                "$INSTALL_DIR/devitrify-reload" --disable > /dev/null 2>&1 || true
             fi
             if [ -x "$INSTALL_DIR/devitrify-menubar" ]; then
-                "$INSTALL_DIR/devitrify-menubar" --restore > /dev/null 2>&1
+                "$INSTALL_DIR/devitrify-menubar" --restore > /dev/null 2>&1 || true
             fi
-            launchctl unload "$AGENT_PLIST" > /dev/null 2>&1
-            launchctl unload "$LEGACY_LAUNCHPAD_PLIST" > /dev/null 2>&1
-            launchctl unload "$INSTALL_DIR/com.apple.Dock.plist" > /dev/null 2>&1
-            launchctl unload /Users/Shared/.launchpad/com.apple.Dock.plist > /dev/null 2>&1
-            launchctl load /System/Library/LaunchAgents/com.apple.Dock.plist > /dev/null 2>&1
-            launchctl start com.apple.Dock.agent > /dev/null 2>&1
 
-            if [ "$(launchctl getenv DYLD_INSERT_LIBRARIES)" = "$INSTALL_DIR/libDevitrify.dylib" ]; then
-                launchctl unsetenv DYLD_INSERT_LIBRARIES
+            launchctl unload "$AGENT_PLIST" > /dev/null 2>&1 || true
+            launchctl unload "$LEGACY_LAUNCHPAD_PLIST" > /dev/null 2>&1 || true
+            launchctl unload "$USER_DOCK_PLIST" > /dev/null 2>&1 || true
+            launchctl unload "$INSTALL_DIR/com.apple.Dock.plist" > /dev/null 2>&1 || true
+            launchctl unload "$LEGACY_DIR/com.apple.Dock.plist" > /dev/null 2>&1 || true
+
+            # Unset DYLD_INSERT_LIBRARIES and remove payloads BEFORE restarting system Dock
+            if [ "$(launchctl getenv DYLD_INSERT_LIBRARIES 2>/dev/null || true)" = "$INSTALL_DIR/libDevitrify.dylib" ]; then
+                launchctl unsetenv DYLD_INSERT_LIBRARIES || true
             fi
-            mv -f "$INSTALL_DIR/DevitrifyCore.dylib" "$INSTALL_DIR/devitrify-agent" \
-                  "$INSTALL_DIR/devitrify-refresh" "$INSTALL_DIR/devitrify-menubar" \
-                  "$INSTALL_DIR/Dock.app" "$INSTALL_DIR/Launchpad.app" \
-                  /Applications/Launchpad.app "$LEGACY_LAUNCHPAD_PLIST" ~/.Trash/ 2>/dev/null || true
+
+            # Never move a setuid-root binary into ~/.Trash; delete it directly as root
+            if [ -e "$INSTALL_DIR/devitrify-menubar" ] || [ -L "$INSTALL_DIR/devitrify-menubar" ]; then
+                sudo rm -f "$INSTALL_DIR/devitrify-menubar" || exit 1
+            fi
+
+            uninstall_ok=1
+            for target in \
+                "$INSTALL_DIR/DevitrifyCore.dylib" \
+                "$INSTALL_DIR/devitrify-agent" \
+                "$INSTALL_DIR/devitrify-refresh" \
+                "$INSTALL_DIR/Dock.app" \
+                "$INSTALL_DIR/Launchpad.app" \
+                "$APPLICATIONS_DIR/Launchpad.app" \
+                "$LEGACY_LAUNCHPAD_PLIST" \
+                "$USER_DOCK_PLIST"; do
+                if ! move_to_trash "$target"; then
+                    printf 'Warning: failed to remove %s\n' "$target" >&2
+                    uninstall_ok=0
+                fi
+            done
+
+            launchctl load "$SYSTEM_LAUNCHAGENTS_DIR/com.apple.Dock.plist" > /dev/null 2>&1 || true
+            launchctl start com.apple.Dock.agent > /dev/null 2>&1 || true
+            "$KILLALL_BIN" "Siri AI" > /dev/null 2>&1 || true
 
             # Processes started while Devitrify was installed still carry DYLD_INSERT_LIBRARIES,
             # and anything they launch fails without the loader. Remove it at next login instead.
+            mkdir -p "$(dirname "$AGENT_PLIST")" || exit 1
+            q_install=$(printf '%s' "$INSTALL_DIR" | sed "s/'/'\\\\''/g")
+            q_plist=$(printf '%s' "$AGENT_PLIST" | sed "s/'/'\\\\''/g")
+            cleanup_cmd="ts=\$(date +%s); if [ -d \"\$HOME/.Trash\" ] && [ -w \"\$HOME/.Trash\" ]; then mv -f '${q_install}' \"\$HOME/.Trash/devitrify-install.\${ts}.\$\$\" 2>/dev/null || rm -rf '${q_install}'; mv -f '${q_plist}' \"\$HOME/.Trash/com.devitrify.agent.plist.\${ts}.\$\$\" 2>/dev/null || rm -f '${q_plist}'; else rm -rf '${q_install}'; rm -f '${q_plist}'; fi"
+            cleanup_cmd_xml=$(printf '%s' "$cleanup_cmd" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g')
             cat > "$AGENT_PLIST" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -61,13 +189,19 @@ if [ -f "$INSTALL_DIR/DevitrifyCore.dylib" ]; then
     <array>
         <string>/bin/sh</string>
         <string>-c</string>
-        <string>mv -f $INSTALL_DIR "\$HOME/Library/LaunchAgents/com.devitrify.agent.plist" ~/.Trash/ 2>/dev/null || true</string>
+        <string>${cleanup_cmd_xml}</string>
     </array>
+    <key>LimitLoadToSessionType</key>
+    <string>Aqua</string>
     <key>RunAtLoad</key>
     <true/>
 </dict>
 </plist>
 EOF
+            if [ "$uninstall_ok" -ne 1 ]; then
+                printf 'Uninstall completed with warnings. Log out and back in to finish.\n' >&2
+                exit 1
+            fi
             printf "Devitrify + Launchpad have been uninstalled. Log out and back in to finish.\n"
             exit 0
             ;;
@@ -76,15 +210,15 @@ else
     printf "Installing Devitrify + Launchpad...\n"
 fi
 
-if csrutil status | grep -q "disabled"; then
+if csrutil status 2>/dev/null | grep -q "System Integrity Protection status: disabled\."; then
     printf "✅ System Integrity Protection (SIP) is disabled.\n"
 else
-    printf 'For this to work, you need to turn off System Integrity Protection by running `csrutil disable` in recoveryOS.\n'
+    printf 'For this to work, you need to turn off System Integrity Protection by running %s in recoveryOS.\n' '`csrutil disable`'
     printf 'https://developer.apple.com/documentation/security/disabling-and-enabling-system-integrity-protection\n'
     exit 1
 fi
 
-current_boot_args=$(nvram boot-args 2>/dev/null | sed 's/^boot-args[[:space:]]*//')
+current_boot_args=$(nvram boot-args 2>/dev/null | sed 's/^boot-args[[:space:]]*//' | tr '\t\n' '  ' | sed -e 's/[[:space:]]\{1,\}/ /g' -e 's/^ //' -e 's/ $//')
 missing=""
 case " $current_boot_args " in
     *" amfi_get_out_of_my_way=0x1 "*|*" amfi_get_out_of_my_way=1 "*) ;;
@@ -102,30 +236,30 @@ esac
 if [ -z "$missing" ]; then
     printf "✅ AMFI is permissive (amfi_get_out_of_my_way, ipc_control_port_options=0, and -arm64e_preview_abi are set).\n"
 else
+    new_boot_args=$(printf '%s%s' "$current_boot_args" "$missing" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
     printf 'Devitrify + Launchpad requires a permissive AMFI so injected dylibs and the re-signed\n'
     printf 'arm64e Dock work across apps. The following boot argument(s) are missing:%s\n' "$missing"
     printf '\n'
-    read -r -p "Add them to your existing boot-args? [Y/n] " response </dev/tty || exit 1
+    prompt_tty "Add them to your existing boot-args? [Y/n] " || exit 1
     case "$response" in
         [nN][oO]|[nN])
             printf 'You can add them yourself with:\n'
-            printf '    sudo nvram boot-args="%s%s"\n' "$current_boot_args" "$missing"
+            printf '    sudo nvram boot-args="%s"\n' "$new_boot_args"
             printf 'then reboot and re-run this script.\n'
             exit 1
             ;;
         *)
-            new_boot_args=$(printf '%s%s' "$current_boot_args" "$missing" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
             printf 'Setting: sudo nvram boot-args="%s"\n' "$new_boot_args"
             sudo nvram boot-args="$new_boot_args" || exit 1
             printf 'Done. This machine needs to reboot for the change to take effect.\n'
-            read -r -p "Reboot now? [Y/n] " response </dev/tty || exit 1
+            prompt_tty "Reboot now? [Y/n] " || exit 1
             case "$response" in
                 [nN][oO]|[nN])
                     printf 'Reboot manually, then re-run this script.\n'
                     ;;
                 *)
                     printf 'Rebooting now. Re-run this script after your Mac restarts.\n'
-                    sudo shutdown -r now
+                    sudo shutdown -r now || exit 1
                     ;;
             esac
             exit 1
@@ -133,35 +267,45 @@ else
     esac
 fi
 
-if ! xcrun --find clang > /dev/null 2>&1; then
-    printf 'Devitrify is built from source, which requires the Xcode Command Line Tools.\n'
-    printf 'Install them with `xcode-select --install`, then re-run this script.\n'
+if ! xcrun --find clang > /dev/null 2>&1 || ! xcrun --find swiftc > /dev/null 2>&1 || ! command -v make > /dev/null 2>&1; then
+    printf 'Devitrify is built from source, which requires the Xcode Command Line Tools (clang, swiftc, make).\n'
+    printf 'Install them with %s, then re-run this script.\n' '`xcode-select --install`'
     exit 1
 fi
 
-printf 'Building and installing Devitrify + Launchpad...\n'
-make clean install-launchpad || exit 1
+validate_install_dir
 
-sudo cp "./build/devitrify-menubar" "$INSTALL_DIR/devitrify-menubar"
-sudo chown root:wheel "$INSTALL_DIR/devitrify-menubar"
-sudo chmod 4755 "$INSTALL_DIR/devitrify-menubar"
+printf 'Building and installing Devitrify + Launchpad...\n'
+make clean || exit 1
+make install-launchpad || exit 1
+
+validate_install_dir
+if [ -L "$INSTALL_DIR/devitrify-menubar" ]; then
+    printf 'Error: %s/devitrify-menubar must not be a symbolic link.\n' "$INSTALL_DIR" >&2
+    exit 1
+fi
+sudo rm -f "$INSTALL_DIR/devitrify-menubar" || exit 1
+sudo install -o root -g wheel -m 4755 "./build/devitrify-menubar" "$INSTALL_DIR/devitrify-menubar" || exit 1
 
 # Retire legacy standalone Launchpad agent if present
-if [ -f "$LEGACY_LAUNCHPAD_PLIST" ]; then
+if [ -f "$LEGACY_LAUNCHPAD_PLIST" ] || [ -L "$LEGACY_LAUNCHPAD_PLIST" ]; then
     launchctl unload "$LEGACY_LAUNCHPAD_PLIST" > /dev/null 2>&1 || true
-    mv -f "$LEGACY_LAUNCHPAD_PLIST" ~/.Trash/ 2>/dev/null || true
+    move_to_trash "$LEGACY_LAUNCHPAD_PLIST" || true
 fi
-if [ -d /Users/Shared/.launchpad ]; then
-    launchctl unload /Users/Shared/.launchpad/com.apple.Dock.plist > /dev/null 2>&1 || true
-    mv -f /Users/Shared/.launchpad ~/.Trash/launchpad-legacy.$(date +%s) 2>/dev/null || true
+if [ -d "$LEGACY_DIR" ]; then
+    launchctl unload "$LEGACY_DIR/com.apple.Dock.plist" > /dev/null 2>&1 || true
+    move_to_trash "$LEGACY_DIR" || true
 fi
 
 printf 'Loading unified Devitrify + Launchpad agent...\n'
-xattr -c ./assets/com.devitrify.agent.plist
-mkdir -p ~/Library/LaunchAgents
-cp ./assets/com.devitrify.agent.plist ~/Library/LaunchAgents
-launchctl unload "$AGENT_PLIST" > /dev/null 2>&1
-launchctl load "$AGENT_PLIST"
+mkdir -p "$(dirname "$AGENT_PLIST")" || exit 1
+launchctl unload "$AGENT_PLIST" > /dev/null 2>&1 || true
+cp ./assets/com.devitrify.agent.plist "$AGENT_PLIST" || exit 1
+xattr -c "$AGENT_PLIST" 2>/dev/null || true
+
+mkdir -p "$USER_CACHE_DIR" 2>/dev/null || true
+rm -f "$DONE_MARKER"
+launchctl load "$AGENT_PLIST" || exit 1
 
 if defaults read "$FEATURE_FLAGS" Solarium 2>/dev/null | grep -q "Enabled = 0"; then
     printf 'Liquid Glass is disabled: glass panels now fall back to frosted glass, and Launchpad is active.\n'
@@ -170,12 +314,22 @@ else
 fi
 printf 'Done!\n'
 
-# The agent sets DYLD_INSERT_LIBRARIES and starts Dock asynchronously; wait for it to finish.
-for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
-    if [ "$(launchctl getenv DYLD_INSERT_LIBRARIES)" = "$INSTALL_DIR/libDevitrify.dylib" ] && \
-       ! /usr/bin/pgrep -f "$INSTALL_DIR/devitrify-agent" >/dev/null 2>&1; then
+# Wait for this devitrify-agent run to complete and release its lock before running devitrify-refresh.
+i=0
+while [ "$i" -lt 40 ]; do
+    if [ -f "$DONE_MARKER" ] && [ ! -d "$LOCK_DIR" ] && \
+       [ "$(launchctl getenv DYLD_INSERT_LIBRARIES 2>/dev/null || true)" = "$INSTALL_DIR/libDevitrify.dylib" ] && \
+       ! "$PGREP_BIN" -f "$INSTALL_DIR/devitrify-agent" >/dev/null 2>&1; then
         break
     fi
     sleep 0.3
+    i=$((i + 1))
 done
-"$INSTALL_DIR/devitrify-refresh"
+
+if [ -d "$LOCK_DIR" ]; then
+    printf 'Warning: devitrify-agent is still running; skipping concurrent devitrify-refresh.\n' >&2
+elif [ -x "$INSTALL_DIR/devitrify-refresh" ]; then
+    "$INSTALL_DIR/devitrify-refresh"
+elif [ "$(launchctl getenv DYLD_INSERT_LIBRARIES 2>/dev/null || true)" = "$INSTALL_DIR/libDevitrify.dylib" ]; then
+    "$KILLALL_BIN" "Siri AI" > /dev/null 2>&1 || true
+fi

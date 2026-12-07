@@ -8,6 +8,8 @@
     <array>
         <string>/Users/Shared/.devitrify/devitrify-agent</string>
     </array>
+    <key>LimitLoadToSessionType</key>
+    <string>Aqua</string>
     <key>RunAtLoad</key>
     <true/>
 </dict>

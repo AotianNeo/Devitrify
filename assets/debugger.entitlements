@@ -4,8 +4,6 @@
 <dict>
     <key>com.apple.security.cs.debugger</key>
     <true/>
-    <key>com.apple.security.get-task-allow</key>
-    <true/>
     <key>task_for_pid-allow</key>
     <true/>
 </dict>

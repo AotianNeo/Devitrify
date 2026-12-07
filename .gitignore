@@ -1,2 +1,10 @@
 .DS_Store
 build/
+build-test/
+build-cov/
+coverage/
+*.profraw
+*.profdata
+*.dSYM/
+*.o
+*.tmp

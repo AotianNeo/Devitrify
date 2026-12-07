@@ -3,17 +3,44 @@
 # started before Devitrify was loaded, and hot-reloads already-injected processes without
 # restarting any app or service.
 
-INSTALL_DIR=/Users/Shared/.devitrify
+set -u
+
+INSTALL_DIR=${DEVITRIFY_INSTALL_DIR:-/Users/Shared/.devitrify}
+SYSCTL_BIN=/usr/sbin/sysctl
+LAUNCHCTL_BIN=/bin/launchctl
+ENV_BIN=/usr/bin/env
+if [ -n "${DEVITRIFY_TOOL_DIR:-}" ]; then
+    [ -x "$DEVITRIFY_TOOL_DIR/sysctl" ] && SYSCTL_BIN="$DEVITRIFY_TOOL_DIR/sysctl"
+    [ -x "$DEVITRIFY_TOOL_DIR/launchctl" ] && LAUNCHCTL_BIN="$DEVITRIFY_TOOL_DIR/launchctl"
+    [ -x "$DEVITRIFY_TOOL_DIR/env" ] && ENV_BIN="$DEVITRIFY_TOOL_DIR/env"
+fi
 
 # Safe Mode auto-disable check
-if [ "$(/usr/sbin/sysctl -n kern.safeboot 2>/dev/null)" = "1" ]; then
-    /bin/launchctl unsetenv DYLD_INSERT_LIBRARIES 2>/dev/null || true
+if [ "$("$SYSCTL_BIN" -n kern.safeboot 2>/dev/null)" = "1" ]; then
+    "$LAUNCHCTL_BIN" unsetenv DYLD_INSERT_LIBRARIES 2>/dev/null || true
     echo "[Devitrify Refresh] ⚠️ System booted in Safe Mode (kern.safeboot=1). Devitrify is automatically disabled."
     exit 0
 fi
 
-if [ "$1" = "-n" ] || [ "$1" = "--status" ] || [ "$1" = "status" ]; then
-    exec "$INSTALL_DIR/devitrify-reload" --status
+RELOAD_BIN="$INSTALL_DIR/devitrify-reload"
+if [ ! -x "$RELOAD_BIN" ]; then
+    printf '[Devitrify Refresh] Error: %s not found or not executable. Is Devitrify installed?\n' "$RELOAD_BIN" >&2
+    exit 1
 fi
 
-exec "$INSTALL_DIR/devitrify-reload" "$@"
+case "${1:-}" in
+    -n|--status|status)
+        shift
+        if [ "$#" -gt 0 ]; then
+            exec "$ENV_BIN" -u DYLD_INSERT_LIBRARIES "$RELOAD_BIN" --status "$@"
+        else
+            exec "$ENV_BIN" -u DYLD_INSERT_LIBRARIES "$RELOAD_BIN" --status
+        fi
+        ;;
+esac
+
+if [ "$#" -gt 0 ]; then
+    exec "$ENV_BIN" -u DYLD_INSERT_LIBRARIES "$RELOAD_BIN" "$@"
+else
+    exec "$ENV_BIN" -u DYLD_INSERT_LIBRARIES "$RELOAD_BIN"
+fi

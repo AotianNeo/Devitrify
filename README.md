@@ -1,22 +1,23 @@
 # Devitrify
 
-Devitrify turns Liquid Glass back into classic frosted glass on macOS Tahoe (26) and macOS Golden Gate (27), and restores the classic macOS **Launchpad** in a single unified package.
+Devitrify turns Liquid Glass back into classic frosted glass on **Apple Silicon (`arm64`)** Macs running macOS Tahoe (26) and macOS Golden Gate (27), and restores the classic macOS **Launchpad** in a single unified package.
 
 With Liquid Glass disabled system-wide, Devitrify keeps all system and third-party apps—including Control Center, Notification Center, Spotlight (Siri AI), QuickTime Player and Screenshot (⌘⇧5), Apple Music, Calculator, System Alerts, and Mac Catalyst apps—working out of the box with classic AppKit and SwiftUI controls, native drop shadows, and uniform Gaussian frosted blur, with zero per-app configuration or whitelist required. At the same time, it restores the classic Launchpad experience removed in macOS 26/27 and automatically self-heals Launchpad across macOS system updates.
 
 ## Usage
-1. [Turn off System Integrity Protection](https://developer.apple.com/documentation/security/disabling-and-enabling-system-integrity-protection) in recoveryOS
-2. Install the Xcode Command Line Tools
-3. Download [Devitrify](https://codeload.github.com/AotianNeo/Devitrify/zip/refs/heads/main) and unzip it
-4. Open Terminal and run the installer script:
+1. Ensure you are on an **Apple Silicon (`arm64`)** Mac running macOS 26 or macOS 27
+2. [Turn off System Integrity Protection](https://developer.apple.com/documentation/security/disabling-and-enabling-system-integrity-protection) in recoveryOS
+3. Install the Xcode Command Line Tools (`xcode-select --install`)
+4. Download [Devitrify](https://codeload.github.com/AotianNeo/Devitrify/zip/refs/heads/main) and unzip it
+5. Open Terminal and run the installer script (prompts for `sudo` to configure AMFI `boot-args` and install the setuid menu bar helper; if `boot-args` are updated, a reboot is required before re-running):
 
 ```bash
 ~/Downloads/Devitrify-main/devitrify
 ```
 
-Tested on macOS Golden Gate 27.2. The installer checks the required AMFI boot arguments, offers to add them if missing, builds Devitrify and the Launchpad shims from source, installs the unified runtime into /Users/Shared/.devitrify, deploys Launchpad into /Applications/Launchpad.app, registers a single login agent, and live-injects Devitrify into all already-running GUI apps and system UI services without restarting them.
+Tested on macOS Golden Gate 27.2. The installer checks the required AMFI boot arguments, offers to add them if missing, builds Devitrify and the Launchpad shims from source, installs the unified runtime into `/Users/Shared/.devitrify`, deploys Launchpad into `/Applications/Launchpad.app`, registers a single Aqua login agent, and live-injects Devitrify into all already-running GUI apps and system UI services without restarting them.
 
-To uninstall and restore the default system Dock and settings, run the installer script again, then log out and back in.
+To uninstall and restore the default system Dock and settings, run the installer script again (prompts for `sudo` to remove the setuid menu bar helper), then log out and back in. Note that uninstalling does **not** automatically re-enable SIP, revert AMFI `boot-args`, or delete `/Library/Preferences/FeatureFlags/Domain/SwiftUI.plist`; revert those manually if desired.
 
 ## Screenshot
 <img width="1920" alt="Devitrify frosted glass showcase across Calculator, System Alert, Spotlight, and Control Center with Solarium disabled" src="assets/showcase.png" />
@@ -40,13 +41,31 @@ sudo defaults delete /Library/Preferences/FeatureFlags/Domain/SwiftUI.plist
 ```
 
 ## Tip: Zero-Restart Hot Reload & System-Wide Toggle
-You can hot-reload changes, check hook status, or toggle Devitrify hooks across all running apps in real time (< 50 ms) without restarting any app:
+You can rebuild and hot-reload changes, or check hook status and toggle Devitrify hooks across all running apps in real time (`< 50 ms`) without rebuilding or restarting any app:
 
 ```bash
-make reload    # Hot-reload DevitrifyCore across all running apps
-make disable   # Unhook and disable Devitrify system-wide in real time
-make enable    # Re-enable Devitrify hooks system-wide in real time
-make status    # Show current hook status and crash-bypass state
+make reload          # Rebuild, install, and hot-reload DevitrifyCore across all running apps
+make disable         # Unhook and disable Devitrify system-wide in real time (no rebuild)
+make enable          # Re-enable Devitrify hooks system-wide in real time (no rebuild)
+make status          # Show current hook status and crash-bypass state
+make install-menubar # Update the setuid menu bar helper (requires sudo)
+```
+
+You can also control an existing installation from anywhere without the source repo via `/Users/Shared/.devitrify/devitrify-refresh`:
+
+```bash
+/Users/Shared/.devitrify/devitrify-refresh           # Live-inject / hot-reload running apps
+/Users/Shared/.devitrify/devitrify-refresh --status  # Alias: -n or status
+/Users/Shared/.devitrify/devitrify-refresh --disable # Disable hooks system-wide
+/Users/Shared/.devitrify/devitrify-refresh --enable  # Re-enable hooks system-wide
+```
+
+## Tip: Running the Hermetic Test Suite & Coverage
+All tests run in isolated temporary directories and `build-test/` / `build-cov/` without modifying `build/` or live system state:
+
+```bash
+make test      # Run static checks, shell/CLI/shim tests, and C/ObjC unit suites
+make coverage  # Measure LLVM line/function/branch coverage across src/*
 ```
 
 ## Tip: Customize the Blur Radius
