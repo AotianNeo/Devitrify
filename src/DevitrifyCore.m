@@ -34,6 +34,16 @@ static void *s_dv_test_loader_handle = NULL;
 static NSString *s_dv_test_exe_path = nil;
 static NSString *s_dv_test_bundle_id = nil;
 static Class s_dv_test_trackpad_defaults_class = Nil;
+static NSString *s_dv_test_launchpad_app_path = nil;
+static int s_dv_test_launchpad_pinch_override = -1; // -1=read prefs, 0=NO, 1=YES
+static Class s_dv_test_modern_floor_class = Nil;
+static int s_dv_test_dock_dark_override = -1;
+static int s_dv_test_dock_reduce_transparency_override = -1;
+static int s_dv_test_dock_increase_contrast_override = -1;
+static int s_dv_test_dock_reduce_desktop_tinting_override = -1;
+static Class s_dv_test_status_bar_window_class = Nil;
+static NSArray *s_dv_test_screens = nil;
+static CGDirectDisplayID (*s_dv_test_display_id_from_uuid)(NSString *) = NULL;
 static Class s_dv_test_icon_manager_class = Nil;
 static Class s_dv_test_ifimage_class = Nil;
 static BOOL s_dv_test_use_nsapp_override = NO;
@@ -51,6 +61,7 @@ static NSString *dv_test_installDir(void) {
 #define DEVITRIFY_CORE_PATH     [DEVITRIFY_INSTALL_DIR stringByAppendingPathComponent:@"DevitrifyCore.dylib"]
 #define DEVITRIFY_LOADER_PATH   [DEVITRIFY_INSTALL_DIR stringByAppendingPathComponent:@"libDevitrify.dylib"]
 #define DEVITRIFY_CLASSIC_DOCK_PATH [DEVITRIFY_INSTALL_DIR stringByAppendingPathComponent:@"Dock.app/Contents/MacOS/Dock"]
+#define DEVITRIFY_LAUNCHPAD_APP_PATH (s_dv_test_launchpad_app_path ?: [DEVITRIFY_INSTALL_DIR stringByAppendingPathComponent:@"Launchpad.app"])
 #else
 #define DEVITRIFY_INSTALL_DIR   @"/Users/Shared/.devitrify"
 #define DEVITRIFY_DISABLED_PATH DEVITRIFY_INSTALL_DIR @"/disabled"
@@ -60,7 +71,10 @@ static NSString *dv_test_installDir(void) {
 #define DEVITRIFY_CORE_PATH     DEVITRIFY_INSTALL_DIR @"/DevitrifyCore.dylib"
 #define DEVITRIFY_LOADER_PATH   DEVITRIFY_INSTALL_DIR @"/libDevitrify.dylib"
 #define DEVITRIFY_CLASSIC_DOCK_PATH DEVITRIFY_INSTALL_DIR @"/Dock.app/Contents/MacOS/Dock"
+#define DEVITRIFY_LAUNCHPAD_APP_PATH @"/Applications/Launchpad.app"
 #endif
+
+#define DEVITRIFY_REFRESH_ICONS_NOTIFY "com.aotianneo.devitrify.refreshIcons"
 
 static _Atomic int s_core_hooks_disabled = 0;
 
@@ -818,6 +832,327 @@ DV_DEFINE_SCREEN_MENUBAR_SWIZZLE(swizzled_screen_revealedMenuBarHeight, s_orig_s
 DV_DEFINE_SCREEN_MENUBAR_SWIZZLE(swizzled_screen_restingMenuBarHeight, s_orig_screen_restingMenuBarHeight)
 DV_DEFINE_SCREEN_MENUBAR_SWIZZLE(swizzled_screen_layoutForcingRevealedMenuBarHeight, s_orig_screen_layoutForcingRevealedMenuBarHeight)
 
+// On macOS 27+, MenuBarAgent maintains a monotonic high-water-mark global double for
+// NSStatusItemHost.Variant.menuBarHeight (`maxGlobal = max(maxGlobal, displayHeight)`).
+// Once a notched built-in display (33pt) has been active in the session, MenuBarAgent
+// permanently sends 33pt to status bar items on non-notched external monitors (24pt),
+// inflating NSStatusBarWindow by 9pt and pushing status item dropdown menus ~10pt below
+// the 24pt menu bar. Fix both at the source in MenuBarAgent (pass each display's actual
+// height instead of the latched global max) and client-side in NSStatusBarWindow so
+// live apps snap flush immediately on reload and across display hot-plugs.
+static const void *kDVOrigStatusBarMenuBarHeightKey = &kDVOrigStatusBarMenuBarHeightKey;
+static IMP s_orig_statusBarWindow_setMenuBarHeight = NULL;
+static __thread int s_in_refresh_statusbar_windows = 0;
+
+static CGFloat dv_actualMenuBarHeightForScreen(id scr) {
+    if (!scr) return 0.0;
+    SEL revSel = NSSelectorFromString(@"_revealedMenuBarHeight");
+    if ([scr respondsToSelector:revSel]) {
+        CGFloat revH = ((CGFloat (*)(id, SEL))objc_msgSend)(scr, revSel);
+        if (isfinite(revH) && revH >= 20.0) {
+            return revH;
+        }
+    }
+    if ([scr respondsToSelector:@selector(frame)] && [scr respondsToSelector:@selector(visibleFrame)]) {
+        NSRect f = ((NSRect (*)(id, SEL))objc_msgSend)(scr, @selector(frame));
+        NSRect vf = ((NSRect (*)(id, SEL))objc_msgSend)(scr, @selector(visibleFrame));
+        CGFloat topGap = NSMaxY(f) - NSMaxY(vf);
+        if (isfinite(topGap) && topGap >= 20.0) {
+            return topGap;
+        }
+    }
+    return 0.0;
+}
+
+static id dv_screenForDisplayIdentifier(NSString *dispUUID, NSArray *screens) {
+    if (![dispUUID isKindOfClass:[NSString class]] || dispUUID.length == 0 || screens.count == 0) {
+        return nil;
+    }
+    CGDirectDisplayID targetID = kCGNullDirectDisplay;
+#ifdef DEVITRIFY_TESTING
+    if (s_dv_test_display_id_from_uuid) {
+        targetID = s_dv_test_display_id_from_uuid(dispUUID);
+    } else
+#endif
+    {
+        CFUUIDRef uuid = CFUUIDCreateFromString(kCFAllocatorDefault, (__bridge CFStringRef)dispUUID);
+        if (uuid) {
+            targetID = CGDisplayGetDisplayIDFromUUID(uuid);
+            CFRelease(uuid);
+        }
+    }
+    if (targetID == kCGNullDirectDisplay) {
+        return nil;
+    }
+    for (id scr in screens) {
+        if (![scr respondsToSelector:@selector(deviceDescription)]) continue;
+        NSDictionary *desc = ((NSDictionary *(*)(id, SEL))objc_msgSend)(scr, @selector(deviceDescription));
+        id num = [desc isKindOfClass:[NSDictionary class]] ? desc[@"NSScreenNumber"] : nil;
+        if ([num respondsToSelector:@selector(unsignedIntValue)] &&
+            (CGDirectDisplayID)[num unsignedIntValue] == targetID) {
+            return scr;
+        }
+    }
+    return nil;
+}
+
+static CGFloat dv_resolvedMenuBarHeightForStatusBarWindow(id win) {
+    if (!win) return 0.0;
+#ifdef DEVITRIFY_TESTING
+    NSArray *screens = s_dv_test_screens ?: [NSScreen screens];
+#else
+    NSArray *screens = [NSScreen screens];
+#endif
+    if (screens.count == 0) return 0.0;
+
+    id statusItem = nil;
+    SEL statusItemSel = sel_registerName("statusItem");
+    if ([win respondsToSelector:statusItemSel]) {
+        statusItem = ((id (*)(id, SEL))objc_msgSend)(win, statusItemSel);
+    }
+
+    // 1. Exact display match via NSStatusItem._displayIdentifier (works even for 0x0 snapshot windows)
+    if (statusItem) {
+        SEL dispIdSel = sel_registerName("_displayIdentifier");
+        if ([statusItem respondsToSelector:dispIdSel]) {
+            id dispId = ((id (*)(id, SEL))objc_msgSend)(statusItem, dispIdSel);
+            if ([dispId isKindOfClass:[NSString class]] && [(NSString *)dispId length] > 0) {
+                id matched = dv_screenForDisplayIdentifier((NSString *)dispId, screens);
+                CGFloat h = dv_actualMenuBarHeightForScreen(matched);
+                if (h >= 20.0) return h;
+            }
+        }
+    }
+
+    // 2. Placed window geometry match (handles presentation window before or after height is applied)
+    if ([win respondsToSelector:@selector(frame)]) {
+        NSRect wf = ((NSRect (*)(id, SEL))objc_msgSend)(win, @selector(frame));
+        BOOL hasPlacedOrigin = (wf.size.width > 0.0 && (wf.size.height > 0.0 || wf.origin.x != 0.0 || wf.origin.y != 0.0));
+        if (hasPlacedOrigin) {
+            for (id scr in screens) {
+                if (![scr respondsToSelector:@selector(frame)]) continue;
+                NSRect sf = ((NSRect (*)(id, SEL))objc_msgSend)(scr, @selector(frame));
+                BOOL onScreen = (wf.size.height > 0.0)
+                    ? NSIntersectsRect(wf, sf)
+                    : NSPointInRect(NSMakePoint(NSMidX(wf), wf.origin.y), sf);
+                if (onScreen) {
+                    CGFloat h = dv_actualMenuBarHeightForScreen(scr);
+                    if (h >= 20.0) return h;
+                }
+            }
+            if ([win respondsToSelector:@selector(screen)]) {
+                CGFloat h = dv_actualMenuBarHeightForScreen(((id (*)(id, SEL))objc_msgSend)(win, @selector(screen)));
+                if (h >= 20.0) return h;
+            }
+        }
+    }
+
+    // 3. StatusItem's screen if available
+    if (statusItem && [statusItem respondsToSelector:@selector(screen)]) {
+        CGFloat h = dv_actualMenuBarHeightForScreen(((id (*)(id, SEL))objc_msgSend)(statusItem, @selector(screen)));
+        if (h >= 20.0) return h;
+    }
+
+    // 4. Common height if every active display has the same menu bar height (e.g. external-only)
+    CGFloat commonH = 0.0;
+    for (id scr in screens) {
+        CGFloat h = dv_actualMenuBarHeightForScreen(scr);
+        if (h < 20.0) return 0.0;
+        if (commonH == 0.0) {
+            commonH = h;
+        } else if (fabs(h - commonH) > 0.5) {
+            return 0.0;
+        }
+    }
+    return commonH;
+}
+
+static void swizzled_statusBarWindow_setMenuBarHeight(id self, SEL _cmd, CGFloat height) {
+    if (!dv_hooksDisabled() && isfinite(height) && height > 0.0) {
+        CGFloat actualH = dv_resolvedMenuBarHeightForStatusBarWindow(self);
+        if (actualH >= 20.0 && height > actualH + 0.5) {
+            objc_setAssociatedObject(self, kDVOrigStatusBarMenuBarHeightKey, @(height), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            height = actualH;
+        } else if (actualH >= 20.0) {
+            objc_setAssociatedObject(self, kDVOrigStatusBarMenuBarHeightKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+    }
+    IMP orig = __atomic_load_n(&s_orig_statusBarWindow_setMenuBarHeight, __ATOMIC_ACQUIRE);
+    if (orig) {
+        ((void (*)(id, SEL, CGFloat))orig)(self, _cmd, height);
+    }
+}
+
+static void dv_refreshLiveStatusBarWindows(BOOL hooksActive) {
+    if (s_in_refresh_statusbar_windows) return;
+#ifdef DEVITRIFY_TESTING
+    id app = s_dv_test_use_nsapp_override ? s_dv_test_nsapp_override : NSApp;
+    Class sbWinCls = s_dv_test_status_bar_window_class ?: NSClassFromString(@"NSStatusBarWindow");
+#else
+    id app = NSApp;
+    Class sbWinCls = NSClassFromString(@"NSStatusBarWindow");
+#endif
+    if (!app || !sbWinCls || ![app respondsToSelector:@selector(windows)]) {
+        return;
+    }
+
+    SEL getSel = sel_registerName("menuBarHeight");
+    SEL setSel = sel_registerName("setMenuBarHeight:");
+    IMP origSet = __atomic_load_n(&s_orig_statusBarWindow_setMenuBarHeight, __ATOMIC_ACQUIRE);
+
+    s_in_refresh_statusbar_windows = 1;
+    @try {
+        NSArray *windows = [((NSArray *(*)(id, SEL))objc_msgSend)(app, @selector(windows)) copy];
+        for (id win in windows) {
+            if (![win isKindOfClass:sbWinCls]) continue;
+            if (![win respondsToSelector:getSel] || ![win respondsToSelector:setSel]) continue;
+            CGFloat curH = ((CGFloat (*)(id, SEL))objc_msgSend)(win, getSel);
+            NSNumber *savedOrig = objc_getAssociatedObject(win, kDVOrigStatusBarMenuBarHeightKey);
+
+            if (hooksActive) {
+                CGFloat actualH = dv_resolvedMenuBarHeightForStatusBarWindow(win);
+                if (actualH < 20.0) continue;
+                CGFloat rawH = savedOrig ? MAX(curH, (CGFloat)savedOrig.doubleValue) : curH;
+                if (rawH > actualH + 0.5) {
+                    objc_setAssociatedObject(win, kDVOrigStatusBarMenuBarHeightKey, @(rawH), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                    if (fabs(curH - actualH) > 0.5) {
+                        if (origSet) {
+                            ((void (*)(id, SEL, CGFloat))origSet)(win, setSel, actualH);
+                        } else {
+                            ((void (*)(id, SEL, CGFloat))objc_msgSend)(win, setSel, actualH);
+                        }
+                    }
+                } else if (savedOrig && rawH > curH + 0.5 && rawH <= actualH + 0.5) {
+                    objc_setAssociatedObject(win, kDVOrigStatusBarMenuBarHeightKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                    if (origSet) {
+                        ((void (*)(id, SEL, CGFloat))origSet)(win, setSel, rawH);
+                    } else {
+                        ((void (*)(id, SEL, CGFloat))objc_msgSend)(win, setSel, rawH);
+                    }
+                }
+            } else if (savedOrig) {
+                CGFloat restoreH = (CGFloat)savedOrig.doubleValue;
+                objc_setAssociatedObject(win, kDVOrigStatusBarMenuBarHeightKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                if (isfinite(restoreH) && restoreH > 0.0 && fabs(curH - restoreH) > 0.5) {
+                    if (origSet) {
+                        ((void (*)(id, SEL, CGFloat))origSet)(win, setSel, restoreH);
+                    } else {
+                        ((void (*)(id, SEL, CGFloat))objc_msgSend)(win, setSel, restoreH);
+                    }
+                }
+            }
+        }
+    } @catch (id ex) {}
+    s_in_refresh_statusbar_windows = 0;
+}
+
+static void dv_installStatusBarScreenObserverIfNeeded(void) {
+#ifdef DEVITRIFY_TESTING
+    return;
+#else
+    Class host = dv_hostClass();
+    if (!host) return;
+    const void *obsKey = (const void *)sel_registerName("dv_statusBarScreenObserverInstalled");
+    os_unfair_lock_lock(&s_registry_lock);
+    BOOL installed = (objc_getAssociatedObject(host, obsKey) != nil);
+    if (!installed) {
+        objc_setAssociatedObject(host, obsKey, @YES, OBJC_ASSOCIATION_RETAIN);
+    }
+    os_unfair_lock_unlock(&s_registry_lock);
+    if (installed) return;
+
+    [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidChangeScreenParametersNotification
+                                                    object:nil
+                                                     queue:NSOperationQueue.mainQueue
+                                                usingBlock:^(__unused NSNotification *note) {
+        dv_refreshLiveStatusBarWindows(!dv_hooksDisabled());
+    }];
+#endif
+}
+
+#if defined(__arm64__)
+// Patch MenuBarAgent's monotonic high-water-mark height read right before
+// NSStatusItemHost.Variant.menuBarHeight.setter:
+//   k+0: adrp xR, #page
+//   k+1: ldr  d0, [xR, #imm]
+//   k+2: fcmp d0, dS
+//   k+3: b.pl +8
+//   k+4: str  dS, [xR, #imm]
+//   ...
+//   k+m:   ldr d0, [xR, #imm]   --> patch to `fmov d0, dS`
+//   k+m+1: bl  <Variant.menuBarHeight.setter>
+static BOOL dv_patchMenuBarAgentMaxHeightInImage(const struct mach_header_64 *hdr, NSMutableDictionary<NSNumber *, NSData *> *patches) {
+    if (!hdr || hdr->magic != MH_MAGIC_64) return NO;
+    unsigned long text_size = 0;
+    const uint32_t *text = (const uint32_t *)getsectiondata(hdr, "__TEXT", "__text", &text_size);
+    if (!text || text_size < 40) return NO;
+
+    size_t n_insns = text_size / 4;
+    BOOL foundAny = NO;
+    for (size_t k = 0; k + 7 < n_insns; k++) {
+        uint32_t w0 = text[k];
+        uint32_t w1 = text[k + 1];
+        uint32_t w2 = text[k + 2];
+        uint32_t w3 = text[k + 3];
+        uint32_t w4 = text[k + 4];
+
+        if ((w0 & 0x9f000000U) != 0x90000000U) continue; // adrp xR, #page
+        uint32_t regR = w0 & 0x1fU;
+        if ((w1 & 0xffc003ffU) != (0xfd400000U | (regR << 5))) continue; // ldr d0, [xR, #imm]
+        if ((w2 & 0xffe0ffffU) != 0x1e602000U) continue; // fcmp d0, dS
+        uint32_t regS = (w2 >> 16) & 0x1fU;
+        if (w3 != 0x54000045U) continue; // b.pl +8
+        if (w4 != (0xfd000000U | (w1 & 0x003fffe0U) | regS)) continue; // str dS, [xR, #imm]
+
+        uint32_t fmovInsn = 0x1e604000U | (regS << 5); // fmov d0, dS
+        for (size_t m = 5; m <= 24 && (k + m + 1) < n_insns; m++) {
+            if ((text[k + m + 1] & 0xfc000000U) != 0x94000000U) continue; // bl <setter>
+            if (text[k + m] == fmovInsn) {
+                foundAny = YES;
+                break;
+            }
+            if (text[k + m] != w1) continue;
+
+            uintptr_t patch_addr = (uintptr_t)&text[k + m];
+            vm_address_t page = 0;
+            vm_size_t pageLen = 0;
+            dv_pageRange(patch_addr, 4, &page, &pageLen);
+            kern_return_t kr = vm_protect(mach_task_self(), page, pageLen, FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+            if (kr == KERN_SUCCESS) {
+                os_unfair_lock_lock(&s_registry_lock);
+                NSNumber *addrKey = @(patch_addr);
+                if (patches && !patches[addrKey]) {
+                    patches[addrKey] = [NSData dataWithBytes:(const void *)patch_addr length:4];
+                }
+                *(uint32_t *)patch_addr = fmovInsn;
+                os_unfair_lock_unlock(&s_registry_lock);
+
+                (void)vm_protect(mach_task_self(), page, pageLen, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
+                sys_icache_invalidate((void *)patch_addr, 4);
+                foundAny = YES;
+            }
+            break;
+        }
+    }
+    return foundAny;
+}
+#endif
+
+static void dv_installMenuBarAgentHeightFix(void) {
+#if defined(__arm64__)
+#ifdef DEVITRIFY_TESTING
+    NSString *exe = s_dv_test_exe_path ?: (NSBundle.mainBundle.executablePath ?: NSProcessInfo.processInfo.arguments.firstObject);
+#else
+    NSString *exe = NSBundle.mainBundle.executablePath ?: NSProcessInfo.processInfo.arguments.firstObject;
+#endif
+    if (!exe || ![exe hasSuffix:@"/MenuBarAgent"]) {
+        return;
+    }
+    const struct mach_header_64 *mainHdr = (const struct mach_header_64 *)_dyld_get_image_header(0);
+    dv_patchMenuBarAgentMaxHeightInImage(mainHdr, dv_inlinePatchMap());
+#endif
+}
+
 static void dv_installClassicMenuEnforcement(void) {
     dv_swizzle([NSUserDefaults class], @selector(boolForKey:), (IMP)swizzled_boolForKey, &s_orig_boolForKey);
 
@@ -843,6 +1178,18 @@ static void dv_installClassicMenuEnforcement(void) {
         dv_swizzle(screenCls, NSSelectorFromString(@"_layoutForcingRevealedMenuBarHeight"),
                    (IMP)swizzled_screen_layoutForcingRevealedMenuBarHeight, &s_orig_screen_layoutForcingRevealedMenuBarHeight);
     }
+
+#ifdef DEVITRIFY_TESTING
+    Class sbWinCls = s_dv_test_status_bar_window_class ?: NSClassFromString(@"NSStatusBarWindow");
+#else
+    Class sbWinCls = NSClassFromString(@"NSStatusBarWindow");
+#endif
+    if (sbWinCls) {
+        dv_swizzle(sbWinCls, NSSelectorFromString(@"setMenuBarHeight:"),
+                   (IMP)swizzled_statusBarWindow_setMenuBarHeight, &s_orig_statusBarWindow_setMenuBarHeight);
+        dv_installStatusBarScreenObserverIfNeeded();
+    }
+    dv_installMenuBarAgentHeightFix();
 
     // Do not pollute NSRegistrationDomain via registerDefaults:; swizzled_boolForKey
     // and dv_setAppKitMenuGlassCache(2) override cleanly and restore cleanly on disable.
@@ -1633,9 +1980,12 @@ static void dv_installSpotlightSearchResultsCrashFix(void) {
 // On macOS 27.2, Siri AI.app (com.apple.campo) and Spotlight.app link SpotlightUIInternal.framework,
 // which registers SpotlightAppsSystemGesture for 5-finger trackpad pinch-in whenever
 // -[NSUserDefaults(SpotlightUIInternal) trackpadAppBrowseEnabled] returns nil or @YES.
-// When Devitrify's classic Launchpad Dock.app is installed, suppress only Spotlight's trackpad
-// app-browse gesture in-memory (returning @NO) so 5-finger pinch opens classic Launchpad alone,
-// without mutating com.apple.spotlight defaults, Cmd+Space, or System Settings.
+// Suppress Spotlight's trackpad app-browse gesture in-memory (returning @NO) when either:
+//   1. Standalone Launchpad Revived (com.mac.launchpad) is installed and its 5-finger pinch
+//      preference (LPRevivedFiveFingerPinchEnabled) is enabled, or
+//   2. A legacy classic Dock.app override is still present on disk.
+// This avoids double-triggering Spotlight Apps alongside Launchpad without mutating
+// com.apple.spotlight defaults, Cmd+Space, or System Settings.
 static BOOL dv_isSpotlightGestureHostProcess(void) {
 #ifdef DEVITRIFY_TESTING
     NSString *bid = s_dv_test_bundle_id ?: [[NSBundle mainBundle] bundleIdentifier];
@@ -1643,6 +1993,15 @@ static BOOL dv_isSpotlightGestureHostProcess(void) {
     NSString *bid = [[NSBundle mainBundle] bundleIdentifier];
 #endif
     return [bid isEqualToString:@"com.apple.campo"] || [bid isEqualToString:@"com.apple.Spotlight"];
+}
+
+static BOOL dv_isLaunchpadRevivedProcess(void) {
+#ifdef DEVITRIFY_TESTING
+    NSString *bid = s_dv_test_bundle_id ?: [[NSBundle mainBundle] bundleIdentifier];
+#else
+    NSString *bid = [[NSBundle mainBundle] bundleIdentifier];
+#endif
+    return [bid isEqualToString:@"com.mac.launchpad"];
 }
 
 static BOOL dv_isClassicDockInstalledOnDisk(void) {
@@ -1654,9 +2013,58 @@ static BOOL dv_isClassicDockInstalledOnDisk(void) {
     return (stat(cpath, &st) == 0 && S_ISREG(st.st_mode));
 }
 
+static BOOL dv_isStandaloneLaunchpadBundleAtPath(NSString *appPath) {
+    if (!appPath.length) return NO;
+    NSString *infoPath = [appPath stringByAppendingPathComponent:@"Contents/Info.plist"];
+    NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:infoPath];
+    if (![info isKindOfClass:[NSDictionary class]]) return NO;
+    id bid = info[@"CFBundleIdentifier"];
+    return [bid isKindOfClass:[NSString class]] && [(NSString *)bid isEqualToString:@"com.mac.launchpad"];
+}
+
+static BOOL dv_isStandaloneLaunchpadInstalledOnDisk(void) {
+    if (dv_isStandaloneLaunchpadBundleAtPath(DEVITRIFY_LAUNCHPAD_APP_PATH)) {
+        return YES;
+    }
+    NSString *backupApp = [DEVITRIFY_INSTALL_DIR stringByAppendingPathComponent:@"Launchpad.app"];
+    if (![backupApp isEqualToString:DEVITRIFY_LAUNCHPAD_APP_PATH] &&
+        dv_isStandaloneLaunchpadBundleAtPath(backupApp)) {
+        return YES;
+    }
+    return NO;
+}
+
+static BOOL dv_isStandaloneLaunchpadPinchEnabled(void) {
+    if (!dv_isStandaloneLaunchpadInstalledOnDisk()) {
+        return NO;
+    }
+#ifdef DEVITRIFY_TESTING
+    if (s_dv_test_launchpad_pinch_override >= 0) {
+        return s_dv_test_launchpad_pinch_override != 0;
+    }
+#endif
+    CFStringRef domain = CFSTR("com.mac.launchpad");
+    CFPreferencesAppSynchronize(domain);
+    CFPropertyListRef val = CFPreferencesCopyAppValue(CFSTR("LPRevivedFiveFingerPinchEnabled"), domain);
+    BOOL enabled = NO;
+    if (val) {
+        if (CFGetTypeID(val) == CFBooleanGetTypeID()) {
+            enabled = CFBooleanGetValue((CFBooleanRef)val) ? YES : NO;
+        } else if (CFGetTypeID(val) == CFNumberGetTypeID()) {
+            enabled = ([(__bridge NSNumber *)val intValue] != 0);
+        }
+        CFRelease(val);
+    }
+    return enabled;
+}
+
+static BOOL dv_shouldSuppressSpotlightTrackpadAppBrowse(void) {
+    return dv_isClassicDockInstalledOnDisk() || dv_isStandaloneLaunchpadPinchEnabled();
+}
+
 static IMP s_orig_nsuserdefaults_trackpadAppBrowseEnabled = NULL;
 static id swizzled_nsuserdefaults_trackpadAppBrowseEnabled(id self, SEL _cmd) {
-    if (!dv_hooksDisabled()) {
+    if (!dv_hooksDisabled() && dv_shouldSuppressSpotlightTrackpadAppBrowse()) {
         return @NO;
     }
     IMP orig = __atomic_load_n(&s_orig_nsuserdefaults_trackpadAppBrowseEnabled, __ATOMIC_ACQUIRE);
@@ -1667,7 +2075,7 @@ static void dv_installSpotlightTrackpadLaunchpadFix(void) {
     if (!dv_isSpotlightGestureHostProcess()) {
         return;
     }
-    if (!dv_isClassicDockInstalledOnDisk()) {
+    if (!dv_isClassicDockInstalledOnDisk() && !dv_isStandaloneLaunchpadInstalledOnDisk()) {
         return;
     }
 #ifdef DEVITRIFY_TESTING
@@ -1876,6 +2284,7 @@ static void dv_refreshLiveWindows(BOOL hooksActive) {
             }
         }
     }
+    dv_refreshLiveStatusBarWindows(hooksActive);
     [NSNotificationCenter.defaultCenter postNotificationName:NSApplicationDidChangeScreenParametersNotification
                                                       object:NSApp];
 }
@@ -2931,7 +3340,8 @@ static void dv_proactivelyHealIconManagerIfLive(void) {
     NSString *exe = NSBundle.mainBundle.executablePath ?: NSProcessInfo.processInfo.arguments.firstObject;
 #endif
     if (app == nil) return;
-    if (exe && ([exe hasSuffix:@"/Dock"] || [exe hasSuffix:@"/Finder"])) {
+    if ((exe && ([exe hasSuffix:@"/Dock"] || [exe hasSuffix:@"/Finder"])) ||
+        dv_isLaunchpadRevivedProcess()) {
         dv_healISIconManagerIfNeeded(YES);
     }
 }
@@ -3122,33 +3532,77 @@ static void dv_sampleSquircleCornerPoints(CGImageRef cg, int *outTransparentCoun
 }
 
 static __thread int s_in_tile_set_image = 0;
+
+static void dv_stripEarlyWhiteSquircleIfNeeded(id tileLayer, CGImageRef img) {
+    if (!img || s_in_tile_set_image || ![tileLayer respondsToSelector:@selector(imageLayer)]) {
+        return;
+    }
+    CALayer *imgLayer = [tileLayer imageLayer];
+    CGImageRef cur = (__bridge CGImageRef)[imgLayer contents];
+    if (!cur) return;
+    int newTrans = 0, newWhite = 0, curTrans = 0, curWhite = 0;
+    dv_sampleSquircleCornerPoints(img, &newTrans, &newWhite);
+    dv_sampleSquircleCornerPoints(cur, &curTrans, &curWhite);
+    // If a running app (e.g. Chrome) pushed a white-squircle .icns replacement image
+    // at Dock startup before IconServices finished rendering the unjailed Type A icon,
+    // clear the replacement app image so the unjailed Type A icon takes effect.
+    if (newTrans >= 3 && curWhite >= 3) {
+        SEL remSel = sel_registerName("_removeReplacementAppImage");
+        if ([tileLayer respondsToSelector:remSel]) {
+            s_in_tile_set_image = 1;
+            @try {
+                ((void (*)(id, SEL))objc_msgSend)(tileLayer, remSel);
+            } @finally {
+                s_in_tile_set_image = 0;
+            }
+        }
+    }
+}
+
+static BOOL dv_shouldRejectWhiteSquircleReplacement(id tileLayer, CGImageRef img) {
+    if (!img || ![tileLayer respondsToSelector:@selector(imageLayer)]) {
+        return NO;
+    }
+    CALayer *imgLayer = [tileLayer imageLayer];
+    CGImageRef existing = (__bridge CGImageRef)[imgLayer contents];
+    if (!existing) return NO;
+    int exTrans = 0, exWhite = 0, repTrans = 0, repWhite = 0;
+    dv_sampleSquircleCornerPoints(existing, &exTrans, &exWhite);
+    dv_sampleSquircleCornerPoints(img, &repTrans, &repWhite);
+    // Reject fallback .icns white-squircle replacement images (e.g. from running Chrome)
+    // when the tile already has an unjailed Type A icon with transparent squircle corners.
+    return (exTrans >= 3 && repWhite >= 3);
+}
+
+static IMP s_orig_tileLayer_setImage2 = NULL;
+static void swizzled_tileLayer_setImage2(id self, SEL _cmd, CGImageRef img, NSUInteger style) {
+    if (!dv_hooksDisabled()) {
+        style = 0;
+        dv_stripEarlyWhiteSquircleIfNeeded(self, img);
+    }
+    IMP orig = __atomic_load_n(&s_orig_tileLayer_setImage2, __ATOMIC_ACQUIRE);
+    if (orig) {
+        ((void (*)(id, SEL, CGImageRef, NSUInteger))orig)(self, _cmd, img, style);
+    }
+}
+
+static IMP s_orig_tileLayer_setImageFilter = NULL;
+static void swizzled_tileLayer_setImageFilter(id self, SEL _cmd, CGImageRef img, NSUInteger style, id filter) {
+    if (!dv_hooksDisabled()) {
+        style = 0;
+        dv_stripEarlyWhiteSquircleIfNeeded(self, img);
+    }
+    IMP orig = __atomic_load_n(&s_orig_tileLayer_setImageFilter, __ATOMIC_ACQUIRE);
+    if (orig) {
+        ((void (*)(id, SEL, CGImageRef, NSUInteger, id))orig)(self, _cmd, img, style, filter);
+    }
+}
+
 static IMP s_orig_tileLayer_setImageSDF = NULL;
 static void swizzled_tileLayer_setImageSDF(id self, SEL _cmd, CGImageRef img, NSUInteger style, id sdf) {
     if (!dv_hooksDisabled()) {
         style = 0;
-        if (img && !s_in_tile_set_image && [self respondsToSelector:@selector(imageLayer)]) {
-            CALayer *imgLayer = [self imageLayer];
-            CGImageRef cur = (__bridge CGImageRef)[imgLayer contents];
-            if (cur) {
-                int newTrans = 0, newWhite = 0, curTrans = 0, curWhite = 0;
-                dv_sampleSquircleCornerPoints(img, &newTrans, &newWhite);
-                dv_sampleSquircleCornerPoints(cur, &curTrans, &curWhite);
-                // If a running app (e.g. Chrome) pushed a white-squircle .icns replacement image
-                // at Dock startup before IconServices finished rendering the unjailed Type A icon,
-                // clear the replacement app image so the unjailed Type A icon takes effect.
-                if (newTrans >= 3 && curWhite >= 3) {
-                    SEL remSel = sel_registerName("_removeReplacementAppImage");
-                    if ([self respondsToSelector:remSel]) {
-                        s_in_tile_set_image = 1;
-                        @try {
-                            ((void (*)(id, SEL))objc_msgSend)(self, remSel);
-                        } @finally {
-                            s_in_tile_set_image = 0;
-                        }
-                    }
-                }
-            }
-        }
+        dv_stripEarlyWhiteSquircleIfNeeded(self, img);
     }
     IMP orig = __atomic_load_n(&s_orig_tileLayer_setImageSDF, __ATOMIC_ACQUIRE);
     if (orig) {
@@ -3156,28 +3610,57 @@ static void swizzled_tileLayer_setImageSDF(id self, SEL _cmd, CGImageRef img, NS
     }
 }
 
+static IMP s_orig_tileLayer_setImageFilterSDF = NULL;
+static void swizzled_tileLayer_setImageFilterSDF(id self, SEL _cmd, CGImageRef img, NSUInteger style, id filter, id sdf) {
+    if (!dv_hooksDisabled()) {
+        style = 0;
+        dv_stripEarlyWhiteSquircleIfNeeded(self, img);
+    }
+    IMP orig = __atomic_load_n(&s_orig_tileLayer_setImageFilterSDF, __ATOMIC_ACQUIRE);
+    if (orig) {
+        ((void (*)(id, SEL, CGImageRef, NSUInteger, id, id))orig)(self, _cmd, img, style, filter, sdf);
+    }
+}
+
 static IMP s_orig_tileLayer_setReplacementAppImage = NULL;
 static void swizzled_tileLayer_setReplacementAppImage(id self, SEL _cmd, CGImageRef img, NSUInteger style) {
     if (!dv_hooksDisabled()) {
         style = 0;
-        if (img && [self respondsToSelector:@selector(imageLayer)]) {
-            CALayer *imgLayer = [self imageLayer];
-            CGImageRef existing = (__bridge CGImageRef)[imgLayer contents];
-            if (existing) {
-                int exTrans = 0, exWhite = 0, repTrans = 0, repWhite = 0;
-                dv_sampleSquircleCornerPoints(existing, &exTrans, &exWhite);
-                dv_sampleSquircleCornerPoints(img, &repTrans, &repWhite);
-                // Reject fallback .icns white-squircle replacement images (e.g. from running Chrome)
-                // when the tile already has an unjailed Type A icon with transparent squircle corners.
-                if (exTrans >= 3 && repWhite >= 3) {
-                    return;
-                }
-            }
+        if (dv_shouldRejectWhiteSquircleReplacement(self, img)) {
+            return;
         }
     }
     IMP orig = __atomic_load_n(&s_orig_tileLayer_setReplacementAppImage, __ATOMIC_ACQUIRE);
     if (orig) {
         ((void (*)(id, SEL, CGImageRef, NSUInteger))orig)(self, _cmd, img, style);
+    }
+}
+
+static IMP s_orig_tileLayer_setReplacementAppImageFilter = NULL;
+static void swizzled_tileLayer_setReplacementAppImageFilter(id self, SEL _cmd, CGImageRef img, NSUInteger style, id filter) {
+    if (!dv_hooksDisabled()) {
+        style = 0;
+        if (dv_shouldRejectWhiteSquircleReplacement(self, img)) {
+            return;
+        }
+    }
+    IMP orig = __atomic_load_n(&s_orig_tileLayer_setReplacementAppImageFilter, __ATOMIC_ACQUIRE);
+    if (orig) {
+        ((void (*)(id, SEL, CGImageRef, NSUInteger, id))orig)(self, _cmd, img, style, filter);
+    }
+}
+
+static IMP s_orig_tileLayer_setReplacementExtraImageFilter = NULL;
+static void swizzled_tileLayer_setReplacementExtraImageFilter(id self, SEL _cmd, CGImageRef img, NSUInteger style, id filter) {
+    if (!dv_hooksDisabled()) {
+        style = 0;
+        if (dv_shouldRejectWhiteSquircleReplacement(self, img)) {
+            return;
+        }
+    }
+    IMP orig = __atomic_load_n(&s_orig_tileLayer_setReplacementExtraImageFilter, __ATOMIC_ACQUIRE);
+    if (orig) {
+        ((void (*)(id, SEL, CGImageRef, NSUInteger, id))orig)(self, _cmd, img, style, filter);
     }
 }
 
@@ -3281,15 +3764,25 @@ static void dv_installIconJailNeutralization(void) {
 
     dv_proactivelyHealIconManagerIfLive();
 
-    // Dock tile & appearance chiclet neutralization
+    // Dock tile & appearance chiclet neutralization (supports both macOS 26 and stock macOS 27 Dock)
     Class clsTileLayer = objc_getClass("DOCKTileLayer");
     if (clsTileLayer) {
         dv_swizzle(clsTileLayer, sel_registerName("_requiresGlassBackground"), (IMP)swizzled_iconStack_returnNo, NULL);
         dv_swizzle(clsTileLayer, sel_registerName("setGlassBackgroundStyle:"), (IMP)swizzled_tileLayer_setGlassBgStyle, &s_orig_tileLayer_setGlassBgStyle);
+        dv_swizzle(clsTileLayer, sel_registerName("_setImage:preferredGlassBackgroundStyle:"),
+                   (IMP)swizzled_tileLayer_setImage2, &s_orig_tileLayer_setImage2);
+        dv_swizzle(clsTileLayer, sel_registerName("_setImage:preferredGlassBackgroundStyle:glassCompositingFilter:"),
+                   (IMP)swizzled_tileLayer_setImageFilter, &s_orig_tileLayer_setImageFilter);
         dv_swizzle(clsTileLayer, sel_registerName("_setImage:preferredGlassBackgroundStyle:SDFElementContents:"),
                    (IMP)swizzled_tileLayer_setImageSDF, &s_orig_tileLayer_setImageSDF);
+        dv_swizzle(clsTileLayer, sel_registerName("_setImage:preferredGlassBackgroundStyle:glassCompositingFilter:SDFElementContents:"),
+                   (IMP)swizzled_tileLayer_setImageFilterSDF, &s_orig_tileLayer_setImageFilterSDF);
         dv_swizzle(clsTileLayer, sel_registerName("_setReplacementAppImage:preferredGlassBackgroundStyle:"),
                    (IMP)swizzled_tileLayer_setReplacementAppImage, &s_orig_tileLayer_setReplacementAppImage);
+        dv_swizzle(clsTileLayer, sel_registerName("_setReplacementAppImage:preferredGlassBackgroundStyle:glassCompositingFilter:"),
+                   (IMP)swizzled_tileLayer_setReplacementAppImageFilter, &s_orig_tileLayer_setReplacementAppImageFilter);
+        dv_swizzle(clsTileLayer, sel_registerName("_setReplacementExtraImage:preferredGlassBackgroundStyle:glassCompositingFilter:"),
+                   (IMP)swizzled_tileLayer_setReplacementExtraImageFilter, &s_orig_tileLayer_setReplacementExtraImageFilter);
     }
     Class clsIconAppearance = objc_getClass("IconAppearance");
     if (clsIconAppearance) {
@@ -3301,33 +3794,637 @@ static void dv_installIconJailNeutralization(void) {
     }
 }
 
+#pragma mark - Stock macOS 27+ Dock Classic Sequoia Floor
+
+static const void *kDVDockClassicFloorContainerKey = &kDVDockClassicFloorContainerKey;
+static const void *kDVDockClassicFloorStyleKey     = &kDVDockClassicFloorStyleKey;
+static const void *kDVDockHiddenGlassLayerKey      = &kDVDockHiddenGlassLayerKey;
+
+static BOOL dv_cfPrefBool(CFStringRef key, CFStringRef domain, BOOL defaultVal) {
+    CFPreferencesAppSynchronize(domain);
+    CFPropertyListRef val = CFPreferencesCopyAppValue(key, domain);
+    BOOL result = defaultVal;
+    if (val) {
+        if (CFGetTypeID(val) == CFBooleanGetTypeID()) {
+            result = CFBooleanGetValue((CFBooleanRef)val) ? YES : NO;
+        } else if (CFGetTypeID(val) == CFNumberGetTypeID()) {
+            result = ([(__bridge NSNumber *)val intValue] != 0);
+        }
+        CFRelease(val);
+    }
+    return result;
+}
+
+static BOOL dv_dockIsDarkMode(void) {
+#ifdef DEVITRIFY_TESTING
+    if (s_dv_test_dock_dark_override >= 0) {
+        return s_dv_test_dock_dark_override != 0;
+    }
+#endif
+    CFPreferencesAppSynchronize(kCFPreferencesAnyApplication);
+    CFPropertyListRef val = CFPreferencesCopyValue(CFSTR("AppleInterfaceStyle"),
+                                                   kCFPreferencesAnyApplication,
+                                                   kCFPreferencesCurrentUser,
+                                                   kCFPreferencesAnyHost);
+    BOOL isDark = NO;
+    if (val) {
+        if (CFGetTypeID(val) == CFStringGetTypeID()) {
+            isDark = [(__bridge NSString *)val isEqualToString:@"Dark"];
+        }
+        CFRelease(val);
+    }
+    return isDark;
+}
+
+// Matches stock Dock's LegacyFloorLayer / ECMaterialLayer materialStyle enum:
+//   0 = normal frosted Sequoia backdrop
+//   1 = Increase Contrast solid opaque gray + thick border
+//   2 = Reduce Transparency solid opaque gray + standard border
+static uint8_t dv_dockMaterialStyle(void) {
+    BOOL increaseContrast = NO;
+    BOOL reduceTransparency = NO;
+#ifdef DEVITRIFY_TESTING
+    increaseContrast = (s_dv_test_dock_increase_contrast_override >= 0)
+        ? (s_dv_test_dock_increase_contrast_override != 0)
+        : dv_cfPrefBool(CFSTR("increaseContrast"), CFSTR("com.apple.universalaccess"), NO);
+    reduceTransparency = (s_dv_test_dock_reduce_transparency_override >= 0)
+        ? (s_dv_test_dock_reduce_transparency_override != 0)
+        : dv_cfPrefBool(CFSTR("reduceTransparency"), CFSTR("com.apple.universalaccess"), NO);
+#else
+    increaseContrast = dv_cfPrefBool(CFSTR("increaseContrast"), CFSTR("com.apple.universalaccess"), NO);
+    reduceTransparency = dv_cfPrefBool(CFSTR("reduceTransparency"), CFSTR("com.apple.universalaccess"), NO);
+#endif
+    if (increaseContrast) return 1U;
+    if (reduceTransparency) return 2U;
+    return 0U;
+}
+
+static BOOL dv_dockUseWallpaperTinting(void) {
+#ifdef DEVITRIFY_TESTING
+    if (s_dv_test_dock_reduce_desktop_tinting_override >= 0) {
+        return s_dv_test_dock_reduce_desktop_tinting_override == 0;
+    }
+#endif
+    return !dv_cfPrefBool(CFSTR("AppleReduceDesktopTinting"), kCFPreferencesAnyApplication, NO);
+}
+
+static NSInteger dv_modernFloorOrientation(CALayer *floor) {
+    if (!floor) return 0;
+    Ivar iv = class_getInstanceVariable([floor class], "orientation");
+    if (!iv) return 0;
+    NSInteger orient = 0;
+    memcpy(&orient, (const uint8_t *)(__bridge void *)floor + ivar_getOffset(iv), sizeof(orient));
+    if (orient < 0 || orient > 2) return 0;
+    return orient;
+}
+
+static CALayer *dv_modernFloorLayerIvar(CALayer *floor, const char *ivarName) {
+    if (!floor || !ivarName) return nil;
+    Ivar iv = class_getInstanceVariable([floor class], ivarName);
+    if (!iv) return nil;
+    id val = object_getIvar(floor, iv);
+    return [val isKindOfClass:[CALayer class]] ? (CALayer *)val : nil;
+}
+
+static CGRect dv_dockClassicPillRect(CGRect bounds, NSInteger orientation) {
+    CGRect pill = CGRectMake(0.0, 0.0, bounds.size.width, bounds.size.height);
+    if (orientation == 1) {
+        pill.origin.x -= 5.0;
+    } else if (orientation == 2) {
+        pill.origin.x += 5.0;
+    } else {
+        pill.origin.y -= 5.0;
+    }
+    return pill;
+}
+
+static CGFloat dv_dockClassicCornerRadius(CGRect pill) {
+    CGFloat minDim = MIN(pill.size.width, pill.size.height);
+    if (!isfinite(minDim) || minDim <= 0.0) return 0.0;
+    CGFloat r = rint(minDim * 0.3125);
+    CGFloat maxR = minDim * 0.45;
+    if (r < 10.0) r = MIN(10.0, maxR);
+    if (r > maxR) r = maxR;
+    return r;
+}
+
+static id dv_makeCAFilterWithType(NSString *type) {
+    Class filterCls = s_clsCAFilter ?: NSClassFromString(@"CAFilter");
+    if (!filterCls || !type.length) return nil;
+    SEL sel = @selector(filterWithType:);
+    if (![filterCls respondsToSelector:sel]) return nil;
+    return ((id (*)(id, SEL, NSString *))objc_msgSend)(filterCls, sel, type);
+}
+
+// Recreates stock Dock's Sequoia ECMaterialLayer backdrop filter chain:
+//   colorSaturate(1.8 Light / 1.6 Dark) -> gaussianBlur(30, normalizeEdges, hardEdges)
+//   -> colorBrightness(-0.01 Light / +0.015 Dark)
+static CALayer *dv_makeSequoiaBackdropLayer(BOOL isDark, BOOL captureOnly) {
+    Class backdropCls = NSClassFromString(@"CABackdropLayer");
+    if (!backdropCls) return nil;
+    CALayer *backdrop = [backdropCls layer];
+    if (!backdrop) return nil;
+
+    SEL wsSel = sel_registerName("setWindowServerAware:");
+    if ([backdrop respondsToSelector:wsSel]) {
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(backdrop, wsSel, YES);
+    }
+    SEL scaleSel = sel_registerName("setScale:");
+    if ([backdrop respondsToSelector:scaleSel]) {
+        ((void (*)(id, SEL, double))objc_msgSend)(backdrop, scaleSel, 0.125);
+    }
+    SEL groupSel = sel_registerName("setGroupName:");
+    if ([backdrop respondsToSelector:groupSel]) {
+        ((void (*)(id, SEL, NSString *))objc_msgSend)(backdrop, groupSel, @"dock-background");
+    }
+    SEL capSel = sel_registerName("setCaptureOnly:");
+    if ([backdrop respondsToSelector:capSel]) {
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(backdrop, capSel, captureOnly);
+    }
+
+    NSMutableArray *filters = [NSMutableArray arrayWithCapacity:3];
+    id sat = dv_makeCAFilterWithType(@"colorSaturate");
+    if (sat) {
+        [sat setValue:@(isDark ? 1.6 : 1.8) forKey:@"inputAmount"];
+        [filters addObject:sat];
+    }
+    id blur = dv_makeCAFilterWithType(@"gaussianBlur");
+    if (blur) {
+        [blur setValue:@YES forKey:@"inputNormalizeEdges"];
+        [blur setValue:@YES forKey:@"inputHardEdges"];
+        [blur setValue:@(30.0) forKey:@"inputRadius"];
+        [filters addObject:blur];
+    }
+    id bright = dv_makeCAFilterWithType(@"colorBrightness");
+    if (bright) {
+        [bright setValue:@(isDark ? 0.015 : -0.01) forKey:@"inputAmount"];
+        [filters addObject:bright];
+    }
+    if (filters.count > 0) {
+        backdrop.filters = filters;
+    }
+    if (!captureOnly) {
+        backdrop.masksToBounds = YES;
+    }
+    backdrop.name = captureOnly ? @"dv_dockCaptureBackdrop" : @"dv_dockBackdrop";
+    return backdrop;
+}
+
+static void dv_setLayerShadowPathIsBounds(CALayer *layer, BOOL flag) {
+    if (!layer) return;
+    SEL sel = sel_registerName("setShadowPathIsBounds:");
+    if ([layer respondsToSelector:sel]) {
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(layer, sel, flag);
+    }
+}
+
+static void dv_setLayerAllowsGroupBlending(CALayer *layer, BOOL flag) {
+    if (!layer) return;
+    SEL sel = sel_registerName("setAllowsGroupBlending:");
+    if ([layer respondsToSelector:sel]) {
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(layer, sel, flag);
+    }
+}
+
+static void dv_applyClassicDockFloorGeometry(CALayer *container, CGRect floorBounds, CGRect pill, CGFloat radius, BOOL isDark, uint8_t style) {
+    container.frame = CGRectMake(0.0, 0.0, floorBounds.size.width, floorBounds.size.height);
+    CGRect localPill = CGRectMake(0.0, 0.0, pill.size.width, pill.size.height);
+
+    for (CALayer *sub in container.sublayers) {
+        NSString *name = sub.name;
+        if ([name isEqualToString:@"dv_dockCaptureBackdrop"]) {
+            sub.frame = pill;
+        } else if ([name isEqualToString:@"dv_dockShadow"]) {
+            sub.frame = pill;
+            sub.cornerRadius = radius;
+            sub.cornerCurve = kCACornerCurveContinuous;
+        } else if ([name isEqualToString:@"dv_dockOuterRim"]) {
+            if (style == 1U) {
+                sub.frame = CGRectInset(pill, -1.0, -1.0);
+                sub.cornerRadius = radius + 1.0;
+            } else if (isDark) {
+                sub.frame = CGRectInset(pill, -0.5, -0.5);
+                sub.cornerRadius = radius + 0.5;
+            } else {
+                sub.frame = pill;
+                sub.cornerRadius = radius;
+            }
+            sub.cornerCurve = kCACornerCurveContinuous;
+        } else if ([name isEqualToString:@"dv_dockMaterial"]) {
+            sub.frame = pill;
+            if (style == 0U) {
+                sub.cornerRadius = 0.0;
+                for (CALayer *matSub in sub.sublayers) {
+                    matSub.frame = localPill;
+                    matSub.cornerRadius = radius;
+                    matSub.cornerCurve = kCACornerCurveContinuous;
+                }
+            } else {
+                sub.cornerRadius = radius;
+                sub.cornerCurve = kCACornerCurveContinuous;
+            }
+        } else if ([name isEqualToString:@"dv_dockInnerRim"]) {
+            sub.frame = pill;
+            sub.cornerRadius = radius;
+            sub.cornerCurve = kCACornerCurveContinuous;
+        }
+    }
+}
+
+static void dv_rebuildClassicDockFloorSublayers(CALayer *container, BOOL isDark, uint8_t style, BOOL useWallpaperTinting) {
+    NSMutableArray<CALayer *> *subs = [NSMutableArray arrayWithCapacity:5];
+
+    if (style == 0U) {
+        CALayer *captureOnly = dv_makeSequoiaBackdropLayer(isDark, YES);
+        if (captureOnly) {
+            [subs addObject:captureOnly];
+        }
+    }
+
+    CALayer *shadowLayer = [CALayer layer];
+    shadowLayer.name = @"dv_dockShadow";
+    shadowLayer.cornerCurve = kCACornerCurveContinuous;
+    dv_setLayerShadowPathIsBounds(shadowLayer, YES);
+    shadowLayer.shadowOpacity = 0.25f;
+    shadowLayer.shadowRadius = 20.0;
+    shadowLayer.shadowOffset = CGSizeZero;
+    [subs addObject:shadowLayer];
+
+    CALayer *outerRim = [CALayer layer];
+    outerRim.name = @"dv_dockOuterRim";
+    outerRim.cornerCurve = kCACornerCurveContinuous;
+    if (style == 1U) {
+        CGColorRef black = CGColorCreateGenericGray(0.0, 1.0);
+        outerRim.backgroundColor = black;
+        if (black) CGColorRelease(black);
+        outerRim.opacity = 0.70f;
+    } else if (isDark) {
+        CGColorRef black = CGColorCreateGenericGray(0.0, 1.0);
+        outerRim.backgroundColor = black;
+        if (black) CGColorRelease(black);
+        outerRim.opacity = 0.50f;
+    } else {
+        dv_setLayerShadowPathIsBounds(outerRim, YES);
+        outerRim.shadowOpacity = 0.35f;
+        outerRim.shadowRadius = 0.625;
+        outerRim.shadowOffset = CGSizeZero;
+    }
+    [subs addObject:outerRim];
+
+    CALayer *materialLayer = [CALayer layer];
+    materialLayer.name = @"dv_dockMaterial";
+    if (style == 0U) {
+        NSMutableArray<CALayer *> *matSubs = [NSMutableArray arrayWithCapacity:3];
+        CALayer *backdrop = dv_makeSequoiaBackdropLayer(isDark, NO);
+        if (backdrop) {
+            [matSubs addObject:backdrop];
+        }
+        CALayer *fillLayer = [CALayer layer];
+        fillLayer.name = @"dv_dockFill";
+        CGColorRef fillColor = CGColorCreateGenericGray(isDark ? 0.1569 : 0.9646, 1.0);
+        fillLayer.backgroundColor = fillColor;
+        if (fillColor) CGColorRelease(fillColor);
+        fillLayer.opacity = isDark ? 0.40f : 0.36f;
+        [matSubs addObject:fillLayer];
+
+        if (useWallpaperTinting) {
+            Class chameleonCls = NSClassFromString(@"CAChameleonLayer");
+            if (chameleonCls) {
+                CALayer *chameleon = [chameleonCls layer];
+                if (chameleon) {
+                    chameleon.name = @"dv_dockChameleon";
+                    chameleon.opacity = 0.05f;
+                    [matSubs addObject:chameleon];
+                }
+            }
+        }
+        materialLayer.sublayers = matSubs;
+        materialLayer.opaque = NO;
+        materialLayer.allowsGroupOpacity = NO;
+        dv_setLayerAllowsGroupBlending(materialLayer, NO);
+    } else {
+        CGFloat solidGray = (style == 1U) ? (isDark ? 0.0588 : 0.7843) : (isDark ? 0.1255 : 0.8548);
+        CGColorRef solidColor = CGColorCreateGenericGray(solidGray, 1.0);
+        materialLayer.backgroundColor = solidColor;
+        if (solidColor) CGColorRelease(solidColor);
+        materialLayer.opaque = YES;
+        materialLayer.allowsGroupOpacity = YES;
+        dv_setLayerAllowsGroupBlending(materialLayer, YES);
+        materialLayer.cornerCurve = kCACornerCurveContinuous;
+    }
+    [subs addObject:materialLayer];
+
+    CALayer *innerRim = [CALayer layer];
+    innerRim.name = @"dv_dockInnerRim";
+    innerRim.cornerCurve = kCACornerCurveContinuous;
+    innerRim.borderWidth = 1.0;
+    CGColorRef white = CGColorCreateGenericGray(1.0, 1.0);
+    innerRim.borderColor = white;
+    if (white) CGColorRelease(white);
+    innerRim.opacity = (style == 1U) ? 0.70f : 0.15f;
+    [subs addObject:innerRim];
+
+    container.sublayers = subs;
+}
+
+static NSHashTable<CALayer *> *dv_liveDockFloorsLocked(void) {
+    Class host = dv_hostClass();
+    const void *key = (const void *)sel_registerName("dv_liveDockFloors");
+    NSHashTable<CALayer *> *table = objc_getAssociatedObject(host, key);
+    if (!table) {
+        table = [NSHashTable weakObjectsHashTable];
+        objc_setAssociatedObject(host, key, table, OBJC_ASSOCIATION_RETAIN);
+    }
+    return table;
+}
+
+static void dv_trackDockModernFloorLayer(CALayer *floor) {
+    if (!floor) return;
+    os_unfair_lock_lock(&s_registry_lock);
+    [dv_liveDockFloorsLocked() addObject:floor];
+    os_unfair_lock_unlock(&s_registry_lock);
+}
+
+static __thread int s_in_modern_floor_update = 0;
+
+static void dv_updateDockModernFloorLayer(CALayer *floor, BOOL active) {
+    if (!floor || s_in_modern_floor_update) return;
+    s_in_modern_floor_update = 1;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    @try {
+        CALayer *hitTestLayer = dv_modernFloorLayerIvar(floor, "hitTestLayer");
+        CALayer *sepLayer = dv_modernFloorLayerIvar(floor, "separatorLayer");
+        CALayer *recentSepLayer = dv_modernFloorLayerIvar(floor, "recentSeparatorLayer");
+        CALayer *container = objc_getAssociatedObject(floor, kDVDockClassicFloorContainerKey);
+
+        if (!active) {
+            if (container) {
+                [container removeFromSuperlayer];
+                objc_setAssociatedObject(floor, kDVDockClassicFloorContainerKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            }
+            for (CALayer *sub in [floor.sublayers copy]) {
+                if (objc_getAssociatedObject(sub, kDVDockHiddenGlassLayerKey)) {
+                    sub.hidden = NO;
+                    objc_setAssociatedObject(sub, kDVDockHiddenGlassLayerKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                }
+            }
+            return;
+        }
+
+        // Hide stock ModernFloorLayer's Liquid Glass root layer (every non-hitTest/separator/classic sublayer).
+        for (CALayer *sub in [floor.sublayers copy]) {
+            if (sub == container || sub == hitTestLayer || sub == sepLayer || sub == recentSepLayer) {
+                continue;
+            }
+            if (!sub.hidden) {
+                sub.hidden = YES;
+            }
+            objc_setAssociatedObject(sub, kDVDockHiddenGlassLayerKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+
+        CGRect bounds = floor.bounds;
+        if (!isfinite(bounds.size.width) || !isfinite(bounds.size.height) ||
+            bounds.size.width <= 1.0 || bounds.size.height <= 1.0) {
+            return;
+        }
+
+        if (!container) {
+            container = [CALayer layer];
+            container.name = @"dv_classicDockFloor";
+            container.masksToBounds = NO;
+            objc_setAssociatedObject(floor, kDVDockClassicFloorContainerKey, container, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+
+        // Keep classic floor above hitTestLayer and below Dock separator layers.
+        if (container.superlayer != floor) {
+            if (hitTestLayer && hitTestLayer.superlayer == floor) {
+                [floor insertSublayer:container above:hitTestLayer];
+            } else {
+                [floor insertSublayer:container atIndex:0];
+            }
+        }
+        NSArray<CALayer *> *ordered = floor.sublayers;
+        NSUInteger cIdx = [ordered indexOfObjectIdenticalTo:container];
+        if (cIdx != NSNotFound) {
+            CALayer *lowestSep = nil;
+            NSUInteger lowestSepIdx = NSNotFound;
+            if (sepLayer && sepLayer.superlayer == floor) {
+                NSUInteger idx = [ordered indexOfObjectIdenticalTo:sepLayer];
+                if (idx != NSNotFound && idx < lowestSepIdx) {
+                    lowestSepIdx = idx;
+                    lowestSep = sepLayer;
+                }
+            }
+            if (recentSepLayer && recentSepLayer.superlayer == floor) {
+                NSUInteger idx = [ordered indexOfObjectIdenticalTo:recentSepLayer];
+                if (idx != NSNotFound && idx < lowestSepIdx) {
+                    lowestSepIdx = idx;
+                    lowestSep = recentSepLayer;
+                }
+            }
+            if (lowestSep && cIdx > lowestSepIdx) {
+                [container removeFromSuperlayer];
+                [floor insertSublayer:container below:lowestSep];
+            }
+        }
+
+        BOOL isDark = dv_dockIsDarkMode();
+        uint8_t style = dv_dockMaterialStyle();
+        BOOL useWallpaperTinting = dv_dockUseWallpaperTinting();
+        NSNumber *sig = @((isDark ? 1 : 0) | ((int)style << 1) | ((useWallpaperTinting ? 1 : 0) << 4));
+        NSNumber *prevSig = objc_getAssociatedObject(container, kDVDockClassicFloorStyleKey);
+        if (!prevSig || ![prevSig isEqualToNumber:sig] || container.sublayers.count == 0) {
+            dv_rebuildClassicDockFloorSublayers(container, isDark, style, useWallpaperTinting);
+            objc_setAssociatedObject(container, kDVDockClassicFloorStyleKey, sig, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+
+        NSInteger orientation = dv_modernFloorOrientation(floor);
+        CGRect pill = dv_dockClassicPillRect(bounds, orientation);
+        CGFloat radius = dv_dockClassicCornerRadius(pill);
+        dv_applyClassicDockFloorGeometry(container, bounds, pill, radius, isDark, style);
+    } @catch (id ex) {
+    } @finally {
+        [CATransaction commit];
+        s_in_modern_floor_update = 0;
+    }
+}
+
+static void dv_refreshLiveDockFloors(BOOL hooksActive) {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            dv_refreshLiveDockFloors(hooksActive);
+        });
+        return;
+    }
+    NSArray<CALayer *> *floors = nil;
+    os_unfair_lock_lock(&s_registry_lock);
+    floors = [dv_liveDockFloorsLocked() allObjects];
+    os_unfair_lock_unlock(&s_registry_lock);
+    for (CALayer *floor in floors) {
+        dv_updateDockModernFloorLayer(floor, hooksActive);
+    }
+}
+
+#ifndef DEVITRIFY_TESTING
+static void dv_dockAppearanceChangedCallback(CFNotificationCenterRef center,
+                                             void *observer,
+                                             CFNotificationName name,
+                                             const void *object,
+                                             CFDictionaryRef userInfo) {
+    (void)center; (void)observer; (void)name; (void)object; (void)userInfo;
+    dv_refreshLiveDockFloors(!dv_hooksDisabled());
+}
+#endif
+
+static void dv_installDockAppearanceObserversIfNeeded(void) {
+#ifdef DEVITRIFY_TESTING
+    return;
+#else
+    Class host = dv_hostClass();
+    if (!host) return;
+    const void *obsKey = (const void *)sel_registerName("dv_dockAppearanceObserversInstalled");
+    os_unfair_lock_lock(&s_registry_lock);
+    BOOL installed = (objc_getAssociatedObject(host, obsKey) != nil);
+    if (!installed) {
+        objc_setAssociatedObject(host, obsKey, @YES, OBJC_ASSOCIATION_RETAIN);
+    }
+    os_unfair_lock_unlock(&s_registry_lock);
+    if (installed) return;
+
+    CFNotificationCenterRef dist = CFNotificationCenterGetDistributedCenter();
+    if (!dist) return;
+    const CFStringRef names[] = {
+        CFSTR("AppleInterfaceThemeChangedNotification"),
+        CFSTR("AppleReduceDesktopTintingChangedNotification"),
+        CFSTR("com.apple.universalaccess.screenGrayscaleDidChange"),
+        CFSTR("com.apple.accessibility.api"),
+    };
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        CFNotificationCenterAddObserver(dist,
+                                        (__bridge const void *)host,
+                                        dv_dockAppearanceChangedCallback,
+                                        names[i],
+                                        NULL,
+                                        CFNotificationSuspensionBehaviorDeliverImmediately);
+    }
+#endif
+}
+
+static IMP s_orig_modernFloor_setFrame = NULL;
+static void swizzled_modernFloor_setFrame(CALayer *self, SEL _cmd, CGRect frame) {
+    IMP orig = __atomic_load_n(&s_orig_modernFloor_setFrame, __ATOMIC_ACQUIRE);
+    if (orig) {
+        ((void (*)(id, SEL, CGRect))orig)(self, _cmd, frame);
+    }
+    dv_trackDockModernFloorLayer(self);
+    dv_updateDockModernFloorLayer(self, !dv_hooksDisabled());
+    if (!dv_hooksDisabled()) {
+        [self setNeedsLayout];
+    }
+}
+
+static IMP s_orig_modernFloor_layoutSublayers = NULL;
+static void swizzled_modernFloor_layoutSublayers(CALayer *self, SEL _cmd) {
+    IMP orig = __atomic_load_n(&s_orig_modernFloor_layoutSublayers, __ATOMIC_ACQUIRE);
+    if (orig) {
+        ((void (*)(id, SEL))orig)(self, _cmd);
+    }
+    dv_trackDockModernFloorLayer(self);
+    dv_updateDockModernFloorLayer(self, !dv_hooksDisabled());
+}
+
+static void dv_installDockClassicFloorFix(void) {
+#ifdef DEVITRIFY_TESTING
+    Class modernFloorCls = s_dv_test_modern_floor_class ?: objc_getClass("_TtC8DockCore16ModernFloorLayer");
+#else
+    Class modernFloorCls = objc_getClass("_TtC8DockCore16ModernFloorLayer");
+#endif
+    if (!modernFloorCls) {
+        return;
+    }
+    dv_installDockAppearanceObserversIfNeeded();
+    dv_swizzle(modernFloorCls, @selector(setFrame:), (IMP)swizzled_modernFloor_setFrame, &s_orig_modernFloor_setFrame);
+    dv_swizzle(modernFloorCls, @selector(layoutSublayers), (IMP)swizzled_modernFloor_layoutSublayers, &s_orig_modernFloor_layoutSublayers);
+}
+
+static void dv_refreshLaunchpadRevivedIconsOnMainThread(void) {
+    if (!dv_isLaunchpadRevivedProcess()) {
+        return;
+    }
+    BOOL shouldDisable = dv_isSafeBoot() || dv_isSystemDisabledOnDisk() || dv_isProcessBypassedOnDisk();
+    dv_setHooksDisabled(shouldDisable);
+    dv_healISIconManagerIfNeeded(YES);
+
+#ifdef DEVITRIFY_TESTING
+    id app = s_dv_test_use_nsapp_override ? s_dv_test_nsapp_override : NSApp;
+#else
+    id app = NSApp;
+#endif
+    if (!app || ![app respondsToSelector:@selector(delegate)]) {
+        return;
+    }
+    @try {
+        id delegate = ((id (*)(id, SEL))objc_msgSend)(app, @selector(delegate));
+        SEL sbSel = sel_registerName("springboard");
+        SEL clearSel = sel_registerName("clearIconCache");
+        if (delegate && [delegate respondsToSelector:sbSel]) {
+            id sb = ((id (*)(id, SEL))objc_msgSend)(delegate, sbSel);
+            if (sb && [sb respondsToSelector:clearSel]) {
+                ((void (*)(id, SEL))objc_msgSend)(sb, clearSel);
+            }
+        }
+    } @catch (id ex) {}
+}
+
 static void dv_installHotReloadListenerIfNeeded(void) {
     Class host = dv_hostClass();
     if (!host) return;
     const void *key = (const void *)sel_registerName("dv_installHotReloadListenerIfNeeded");
     os_unfair_lock_lock(&s_registry_lock);
-    if (objc_getAssociatedObject(host, key)) {
-        os_unfair_lock_unlock(&s_registry_lock);
-        return;
-    }
-
-    int token = 0;
-    uint32_t status = NOTIFY_STATUS_FAILED;
+    if (!objc_getAssociatedObject(host, key)) {
+        int token = 0;
+        uint32_t status = NOTIFY_STATUS_FAILED;
 #ifdef DEVITRIFY_TESTING
-    if (s_dv_test_notify_register_dispatch) {
-        status = (uint32_t)s_dv_test_notify_register_dispatch("com.aotianneo.devitrify.reload", &token, dispatch_get_main_queue(), ^(int t) {
+        if (s_dv_test_notify_register_dispatch) {
+            status = (uint32_t)s_dv_test_notify_register_dispatch("com.aotianneo.devitrify.reload", &token, dispatch_get_main_queue(), ^(int t) {
+                (void)t;
+                dv_performHotReload();
+            });
+        }
+#else
+        status = notify_register_dispatch("com.aotianneo.devitrify.reload", &token, dispatch_get_main_queue(), ^(int t) {
             (void)t;
             dv_performHotReload();
         });
-    }
-#else
-    status = notify_register_dispatch("com.aotianneo.devitrify.reload", &token, dispatch_get_main_queue(), ^(int t) {
-        (void)t;
-        dv_performHotReload();
-    });
 #endif
-    if (status == NOTIFY_STATUS_OK) {
-        objc_setAssociatedObject(host, key, @YES, OBJC_ASSOCIATION_RETAIN);
+        if (status == NOTIFY_STATUS_OK) {
+            objc_setAssociatedObject(host, key, @YES, OBJC_ASSOCIATION_RETAIN);
+        }
+    }
+
+    if (dv_isLaunchpadRevivedProcess()) {
+        const void *lpKey = (const void *)sel_registerName("dv_installLaunchpadIconRefreshListenerIfNeeded");
+        if (!objc_getAssociatedObject(host, lpKey)) {
+            int lpToken = 0;
+            uint32_t lpStatus = NOTIFY_STATUS_FAILED;
+#ifdef DEVITRIFY_TESTING
+            if (s_dv_test_notify_register_dispatch) {
+                lpStatus = (uint32_t)s_dv_test_notify_register_dispatch(DEVITRIFY_REFRESH_ICONS_NOTIFY, &lpToken, dispatch_get_main_queue(), ^(int t) {
+                    (void)t;
+                    dv_refreshLaunchpadRevivedIconsOnMainThread();
+                });
+            }
+#else
+            lpStatus = notify_register_dispatch(DEVITRIFY_REFRESH_ICONS_NOTIFY, &lpToken, dispatch_get_main_queue(), ^(int t) {
+                (void)t;
+                dv_refreshLaunchpadRevivedIconsOnMainThread();
+            });
+#endif
+            if (lpStatus == NOTIFY_STATUS_OK) {
+                objc_setAssociatedObject(host, lpKey, @YES, OBJC_ASSOCIATION_RETAIN);
+            }
+        }
     }
     os_unfair_lock_unlock(&s_registry_lock);
 }
@@ -3375,6 +4472,7 @@ static void dv_runInitOnMainThread(void) {
 
         if (sysDisabled || procBypassed) {
             dv_restoreAllSwizzlesAndPatchesWithInline(YES);
+            dv_refreshLiveDockFloors(NO);
             if (hasAppKit) {
                 dv_syncSolariumInMemoryCaches(NO);
                 dv_setAppKitMenuGlassCache(0);
@@ -3402,12 +4500,16 @@ static void dv_runInitOnMainThread(void) {
             }
 
             dv_installIconJailNeutralization();
+            dv_installDockClassicFloorFix();
         });
 
         // Perform live window refresh outside sigsetjmp/siglongjmp so app notification
         // observers or background thread faults cannot interact with our signal guard.
-        if (ok && hasAppKit && NSApp) {
-            dv_refreshLiveWindows(YES);
+        if (ok) {
+            dv_refreshLiveDockFloors(YES);
+            if (hasAppKit && NSApp) {
+                dv_refreshLiveWindows(YES);
+            }
         }
     }
 }

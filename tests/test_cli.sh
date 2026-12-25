@@ -10,7 +10,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CLI="$REPO_ROOT/devitrify"
 
 # Helper: configure standard healthy stubs (Apple Silicon, macOS 27.2, normal boot,
-# SIP disabled, all AMFI boot-args present, clang/swiftc/make available, fast sleep).
+# SIP disabled, all AMFI boot-args present, clang/make available, fast sleep).
 setup_healthy_cli_stubs() {
     local macos_ver="${1-27.2}"
     local safeboot="${2-0}"
@@ -26,6 +26,7 @@ setup_healthy_cli_stubs() {
     make_recording_stub sleep 0 ""
     make_recording_stub pgrep 1 ""
     make_recording_stub killall 0 ""
+    make_recording_stub open 0 ""
 
     write_stub launchctl <<'EOF'
 printf "launchctl" >> "$SANDBOX_CALLS_LOG"
@@ -58,9 +59,10 @@ printf "make" >> "$SANDBOX_CALLS_LOG"
 for a in "$@"; do printf " %s" "$a" >> "$SANDBOX_CALLS_LOG"; done
 printf "\n" >> "$SANDBOX_CALLS_LOG"
 if [ "${1:-}" = "install-launchpad" ]; then
-    mkdir -p "$DEVITRIFY_INSTALL_DIR"
+    mkdir -p "$DEVITRIFY_INSTALL_DIR" "$DEVITRIFY_APPLICATIONS_DIR/Launchpad.app/Contents"
     : > "$DEVITRIFY_INSTALL_DIR/libDevitrify.dylib"
     : > "$DEVITRIFY_INSTALL_DIR/DevitrifyCore.dylib"
+    : > "$DEVITRIFY_APPLICATIONS_DIR/Launchpad.app/Contents/Info.plist"
     cat > "$DEVITRIFY_INSTALL_DIR/devitrify-refresh" <<'RSH'
 #!/bin/sh
 printf "devitrify-refresh" >> "$SANDBOX_CALLS_LOG"
@@ -93,6 +95,7 @@ EOF
 setup_installed_sandbox() {
     mkdir -p \
         "$SANDBOX_INSTALL_DIR/Dock.app/Contents/MacOS" \
+        "$SANDBOX_INSTALL_DIR/Frameworks/DynamicDesktop.framework" \
         "$SANDBOX_INSTALL_DIR/Launchpad.app/Contents/MacOS" \
         "$SANDBOX_APPS_DIR/Launchpad.app/Contents/MacOS" \
         "$SANDBOX_USER_CACHE_DIR"
@@ -100,6 +103,7 @@ setup_installed_sandbox() {
     : > "$SANDBOX_INSTALL_DIR/libDevitrify.dylib"
     : > "$SANDBOX_INSTALL_DIR/devitrify-agent"
     : > "$SANDBOX_INSTALL_DIR/devitrify-refresh"
+    : > "$SANDBOX_INSTALL_DIR/com.apple.Dock.plist"
     : > "$SANDBOX_INSTALL_DIR/Dock.app/Contents/MacOS/Dock"
     : > "$SANDBOX_INSTALL_DIR/Launchpad.app/Contents/MacOS/Launchpad"
     : > "$SANDBOX_APPS_DIR/Launchpad.app/Contents/MacOS/Launchpad"
@@ -195,6 +199,7 @@ EOF
     assert_file_contains "$LAST_OUTPUT" "Devitrify + Launchpad have been uninstalled."
     assert_file_contains "$SANDBOX_CALLS_LOG" "devitrify-reload --disable"
     assert_file_contains "$SANDBOX_CALLS_LOG" "devitrify-menubar --restore"
+    assert_file_contains "$SANDBOX_CALLS_LOG" "killall -TERM Launchpad"
     assert_file_contains "$SANDBOX_CALLS_LOG" "launchctl unload $SANDBOX_HOME/Library/LaunchAgents/com.devitrify.agent.plist"
     assert_file_contains "$SANDBOX_CALLS_LOG" "launchctl unload $SANDBOX_HOME/Library/LaunchAgents/com.launchpad.agent.plist"
     assert_file_contains "$SANDBOX_CALLS_LOG" "launchctl unload $SANDBOX_USER_DOCK_PLIST"
@@ -227,6 +232,8 @@ EOF
     assert_not_exists "$SANDBOX_INSTALL_DIR/devitrify-agent"
     assert_not_exists "$SANDBOX_INSTALL_DIR/devitrify-refresh"
     assert_not_exists "$SANDBOX_INSTALL_DIR/Dock.app"
+    assert_not_exists "$SANDBOX_INSTALL_DIR/Frameworks"
+    assert_not_exists "$SANDBOX_INSTALL_DIR/com.apple.Dock.plist"
     assert_not_exists "$SANDBOX_INSTALL_DIR/Launchpad.app"
     assert_not_exists "$SANDBOX_APPS_DIR/Launchpad.app" \
         "Applications/Launchpad.app must be cleanly removed without Trash basename collision"
@@ -314,6 +321,8 @@ y
 EOF
     assert_exit 0 "uninstall must succeed cleanly even when Trash already has Dock.app & Launchpad.app"
     assert_not_exists "$SANDBOX_INSTALL_DIR/Dock.app"
+    assert_not_exists "$SANDBOX_INSTALL_DIR/Frameworks"
+    assert_not_exists "$SANDBOX_INSTALL_DIR/com.apple.Dock.plist"
     assert_not_exists "$SANDBOX_INSTALL_DIR/Launchpad.app"
     assert_not_exists "$SANDBOX_APPS_DIR/Launchpad.app"
 }
@@ -328,6 +337,8 @@ y
 EOF
     assert_exit 0 "uninstall must succeed via rm fallback when ~/.Trash is missing"
     assert_not_exists "$SANDBOX_INSTALL_DIR/Dock.app"
+    assert_not_exists "$SANDBOX_INSTALL_DIR/Frameworks"
+    assert_not_exists "$SANDBOX_INSTALL_DIR/com.apple.Dock.plist"
     assert_not_exists "$SANDBOX_INSTALL_DIR/Launchpad.app"
     assert_not_exists "$SANDBOX_APPS_DIR/Launchpad.app"
 }
@@ -471,7 +482,7 @@ test_missing_clang_aborts() {
     assert_file_not_contains "$SANDBOX_CALLS_LOG" "make"
 }
 
-test_missing_swiftc_aborts() {
+test_install_does_not_require_swiftc() {
     setup_healthy_cli_stubs "27.2" "0"
     write_stub xcrun <<'EOF'
 if [ "${1:-}" = "--find" ] && [ "${2:-}" = "clang" ]; then
@@ -482,9 +493,8 @@ exit 1
 EOF
 
     run_in_sandbox "$CLI" </dev/null
-    assert_exit 1 "missing swiftc must exit 1"
-    assert_file_contains "$LAST_OUTPUT" "swiftc"
-    assert_file_not_contains "$SANDBOX_CALLS_LOG" "make"
+    assert_exit 0 "install must succeed with clang+make even without swiftc"
+    assert_file_contains "$SANDBOX_CALLS_LOG" "make install-launchpad"
 }
 
 # --- 7. Security & installation flows ---
@@ -537,11 +547,15 @@ test_full_install_solarium_disabled_and_legacy_cleanup() {
     setup_healthy_cli_stubs "27.2" "0"
     make_recording_stub defaults 0 "{ Enabled = 0; }"
     : > "$SANDBOX_HOME/Library/LaunchAgents/com.launchpad.agent.plist"
-    mkdir -p "$SANDBOX_LEGACY_DIR"
+    mkdir -p "$SANDBOX_LEGACY_DIR" "$SANDBOX_USER_CACHE_DIR" \
+             "$SANDBOX_INSTALL_DIR/Dock.app/Contents/MacOS" \
+             "$SANDBOX_INSTALL_DIR/Frameworks/DynamicDesktop.framework"
     : > "$SANDBOX_LEGACY_DIR/com.apple.Dock.plist"
+    : > "$SANDBOX_USER_DOCK_PLIST"
+    : > "$SANDBOX_INSTALL_DIR/com.apple.Dock.plist"
 
     run_in_sandbox "$CLI" </dev/null
-    assert_exit 0 "fresh install should exit 0"
+    assert_exit 0 "fresh install with legacy Dock artifacts should exit 0"
 
     assert_file_contains "$LAST_OUTPUT" "Installing Devitrify + Launchpad..."
     assert_file_contains "$LAST_OUTPUT" "Liquid Glass is disabled:"
@@ -557,10 +571,19 @@ test_full_install_solarium_disabled_and_legacy_cleanup() {
         "sudo install -o root -g wheel -m 4755 ./build/devitrify-menubar $SANDBOX_INSTALL_DIR/devitrify-menubar"
     assert_file_not_contains "$SANDBOX_CALLS_LOG" "sudo chmod 4755"
 
-    # Legacy artifacts cleaned up into sandbox Trash with unique suffixes
+    # Legacy Dock-replacement artifacts cleaned up into sandbox Trash and stock Dock restored
     assert_not_exists "$SANDBOX_HOME/Library/LaunchAgents/com.launchpad.agent.plist"
     assert_not_exists "$SANDBOX_LEGACY_DIR"
+    assert_not_exists "$SANDBOX_USER_DOCK_PLIST"
+    assert_not_exists "$SANDBOX_INSTALL_DIR/com.apple.Dock.plist"
+    assert_not_exists "$SANDBOX_INSTALL_DIR/Dock.app"
+    assert_not_exists "$SANDBOX_INSTALL_DIR/Frameworks"
     assert_file_contains "$SANDBOX_CALLS_LOG" "launchctl unload $SANDBOX_LEGACY_DIR/com.apple.Dock.plist"
+    assert_file_contains "$SANDBOX_CALLS_LOG" "launchctl unload $SANDBOX_USER_DOCK_PLIST"
+    assert_file_contains "$SANDBOX_CALLS_LOG" "launchctl unload $SANDBOX_INSTALL_DIR/com.apple.Dock.plist"
+    assert_call_order "$SANDBOX_CALLS_LOG" \
+        "launchctl load $SANDBOX_SYS_LA_DIR/com.apple.Dock.plist" \
+        "launchctl start com.apple.Dock.agent"
 
     # LaunchAgent installed & xattr run on installed copy (NEVER repo ./assets/)
     local installed_plist="$SANDBOX_HOME/Library/LaunchAgents/com.devitrify.agent.plist"
@@ -576,6 +599,10 @@ test_full_install_solarium_disabled_and_legacy_cleanup() {
     assert_call_order "$SANDBOX_CALLS_LOG" \
         "launchctl load $installed_plist" \
         "devitrify-refresh"
+    # Standalone Launchpad Revived launched quietly in background after refresh
+    assert_call_order "$SANDBOX_CALLS_LOG" \
+        "devitrify-refresh" \
+        "open -g -a $SANDBOX_APPS_DIR/Launchpad.app --args --background"
     # Install delegates Siri AI restart to devitrify-refresh/devitrify-reload (no redundant double killall)
     assert_file_not_contains "$SANDBOX_CALLS_LOG" "killall Siri AI"
 }
@@ -607,6 +634,10 @@ test_full_install_solarium_enabled_message() {
     run_in_sandbox "$CLI" </dev/null
     assert_exit 0 "install with Solarium enabled should exit 0"
     assert_file_contains "$LAST_OUTPUT" "Liquid Glass is enabled: refraction is removed from glass"
+    # Clean fresh install without legacy Dock artifacts must NOT needlessly reload system Dock
+    assert_file_not_contains "$SANDBOX_CALLS_LOG" "launchctl load $SANDBOX_SYS_LA_DIR/com.apple.Dock.plist"
+    assert_file_not_contains "$SANDBOX_CALLS_LOG" "launchctl start com.apple.Dock.agent"
+    assert_file_contains "$SANDBOX_CALLS_LOG" "open -g -a $SANDBOX_APPS_DIR/Launchpad.app --args --background"
 }
 
 test_install_make_failure_aborts() {
@@ -708,7 +739,7 @@ run_test test_amfi_partial_missing_accept_no_reboot
 run_test test_amfi_missing_accept_and_reboot
 run_test test_amfi_sudo_nvram_failure_aborts
 run_test test_missing_clang_aborts
-run_test test_missing_swiftc_aborts
+run_test test_install_does_not_require_swiftc
 run_test test_install_rejects_symlink_install_dir
 run_test test_install_rejects_foreign_owner_install_dir
 run_test test_install_rejects_symlink_menubar_target

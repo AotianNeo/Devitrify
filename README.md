@@ -15,9 +15,9 @@ With Liquid Glass disabled system-wide, Devitrify keeps all system and third-par
 ~/Downloads/Devitrify-main/devitrify
 ```
 
-Tested on macOS Golden Gate 27.2. The installer checks the required AMFI boot arguments, offers to add them if missing, builds Devitrify and the Launchpad shims from source, installs the unified runtime into `/Users/Shared/.devitrify`, deploys Launchpad into `/Applications/Launchpad.app`, registers a single Aqua login agent, and live-injects Devitrify into all already-running GUI apps and system UI services without restarting them.
+Tested on macOS Golden Gate 27.2. The installer checks the required AMFI boot arguments, offers to add them if missing, builds Devitrify from source, installs the runtime into `/Users/Shared/.devitrify`, deploys standalone [Launchpad Revived](https://github.com/nfzerox/LaunchpadRevived) into `/Applications/Launchpad.app` without replacing Apple's stock system Dock, registers a single Aqua login agent, and live-injects Devitrify into all already-running GUI apps and system UI services without restarting them.
 
-To uninstall and restore the default system Dock and settings, run the installer script again (prompts for `sudo` to remove the setuid menu bar helper), then log out and back in. Note that uninstalling does **not** automatically re-enable SIP, revert AMFI `boot-args`, or delete `/Library/Preferences/FeatureFlags/Domain/SwiftUI.plist`; revert those manually if desired.
+To uninstall and restore system defaults, run the installer script again (prompts for `sudo` to remove the setuid menu bar helper), then log out and back in. Note that uninstalling does **not** automatically re-enable SIP, revert AMFI `boot-args`, or delete `/Library/Preferences/FeatureFlags/Domain/SwiftUI.plist`; revert those manually if desired.
 
 ## Screenshot
 <img width="1920" alt="Devitrify frosted glass showcase across Calculator, System Alert, Spotlight, and Control Center with Solarium disabled" src="assets/showcase.png" />
@@ -44,11 +44,12 @@ sudo defaults delete /Library/Preferences/FeatureFlags/Domain/SwiftUI.plist
 You can rebuild and hot-reload changes, or check hook status and toggle Devitrify hooks across all running apps in real time (`< 50 ms`) without rebuilding or restarting any app:
 
 ```bash
-make reload          # Rebuild, install, and hot-reload DevitrifyCore across all running apps
-make disable         # Unhook and disable Devitrify system-wide in real time (no rebuild)
-make enable          # Re-enable Devitrify hooks system-wide in real time (no rebuild)
-make status          # Show current hook status and crash-bypass state
-make install-menubar # Update the setuid menu bar helper (requires sudo)
+make reload           # Rebuild, install, and hot-reload DevitrifyCore across all running apps
+make disable          # Unhook and disable Devitrify system-wide in real time (no rebuild)
+make enable           # Re-enable Devitrify hooks system-wide in real time (no rebuild)
+make status           # Show current hook status and crash-bypass state
+make install-menubar  # Update the setuid menu bar helper (requires sudo)
+make update-launchpad # Pull and verify the latest standalone Launchpad Revived release into assets/
 ```
 
 You can also control an existing installation from anywhere without the source repo via `/Users/Shared/.devitrify/devitrify-refresh`:
@@ -64,7 +65,7 @@ You can also control an existing installation from anywhere without the source r
 All tests run in isolated temporary directories and `build-test/` / `build-cov/` without modifying `build/` or live system state:
 
 ```bash
-make test      # Run static checks, shell/CLI/shim tests, and C/ObjC unit suites
+make test      # Run static checks, shell/CLI/script tests, and C/ObjC unit suites
 make coverage  # Measure LLVM line/function/branch coverage across src/*
 ```
 
@@ -81,8 +82,9 @@ make reload
 - **Spotlight (Siri AI) In-Process Recovery**: For processes linking SpotlightUIInternal, DevitrifyCore patches the SwiftUICore AllowedInCompatibilityKey getter in memory so Spotlight's search bar and results panel render their frosted glass background without enabling new-style SwiftUI controls in other apps.
 - **QuartzCore Refraction & Rim Neutralization**: DevitrifyCore intercepts CAFilter and CASDFKeyFillHighlightEffect so glassBackground and glassForeground filters have their refraction, bleed, chromatic aberration, and specular highlight amounts zeroed out, leaving a clean Gaussian blur with native drop shadows intact.
 - **Dynamic AppKit Classic Menus**: DevitrifyCore enforces classic AppKit popup menus and dynamically locates AppKit's in-memory glass menu configuration cache bytes via ARM64 instruction decoding—supporting instant live switching on hot-reload with zero hardcoded addresses.
-- **33pt Notched Menu Bar & Window Manager Normalization**: The setuid helper patches WindowServer's SkyLight menu bar height check in memory (under task suspension for thread safety) to keep the compact 33-point notched menu bar height. In addition, DevitrifyCore normalizes NSCGSDisplay and NSScreen menu bar height queries on notched displays to 33 points and broadcasts screen parameter updates so window managers such as Rectangle always compute exact window frames.
+- **33pt Notched Menu Bar & External Display Dropdown Alignment**: The setuid helper patches WindowServer's SkyLight menu bar height check in memory (under task suspension for thread safety) to keep the compact 33-point notched menu bar height, and DevitrifyCore normalizes NSCGSDisplay and NSScreen menu bar height queries on notched displays to 33 points so window managers such as Rectangle compute exact window frames. On macOS 27+, DevitrifyCore also patches `MenuBarAgent`'s monotonic max-height latch in memory and clamps `NSStatusBarWindow` heights to each display's true menu bar height (with live refresh on display changes and automatic `MenuBarAgent` restart on reload/toggle), eliminating the ~10pt gap below the 24pt menu bar on external displays when opening status item menus.
+- **Classic Dock Frosted Floor (macOS 26/27)**: When Solarium is disabled system-wide, Apple's stock non-AppKit `Dock.app` falls back to a fully transparent dock background. The loader enables SwiftUICore Solarium gating for `IconServices`-linked UI hosts such as `Dock`, and DevitrifyCore reconstructs a classic Sequoia frosted glass backdrop, tint, and hairline border on `_TtC8DockCore16ModernFloorLayer` with clean rollback on `--disable`.
 - **Liquid Glass App Icon Border & Squircle Plate De-Vitrification**: Inside iconservicesagent and AppKit/CoreUI clients, DevitrifyCore hooks IFGraphicSymbolDescriptor, ISMutableStoreIndex, and CUICatalog named-lookup rendering to suppress Liquid Glass specular borders, drop shadows, and synthetic squircle backplates on both layered vector icons and multi-sized Assets.car icons, while proportionally normalizing Type A free-floating foreground glyphs in Extended sRGB float space.
 - **Lock Screen & Menu Bar Clock Format Separation**: When Solarium is disabled, macOS LoginUIKit falls back to a legacy text view where LUI2BigTimeViewController formats the lock-screen clock using its cached CFLocale and ClockSettings.plist. Because loginwindow runs as a root daemon outside user DYLD injection, the reload tool briefly pulses AppleICUForce24HourTime across AppleTimePreferencesChangedNotification so loginwindow caches 24-hour lock-screen formatting without AM/PM markers, then immediately clears AppleICUForce24HourTime and refreshes com.apple.menuextra.clock so ControlCenter's top-right menu bar clock preserves the user's 12-hour AM/PM format.
 - **Fault-Tolerant Crash Guard**: Both initial loading and live hot-reloads are wrapped in a POSIX signal guard (SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGABRT) and Objective-C exception handler. If any hook ever faults in a process, Devitrify automatically rolls back all swizzles and inline patches in that process and marks it for bypass so the host app continues running without interruption.
-- **Unified Launchpad Revived Integration**: DynamicDesktop.framework and WindowManagerShim.dylib are compiled from source and installed alongside the macOS 26 Launchpad-capable Dock and Launchpad bundles under /Users/Shared/.devitrify, with ad-hoc re-signing that preserves original entitlements across Dock and its XPCServices, and automatic login self-healing if a macOS update removes /Applications/Launchpad.app.
+- **Standalone Launchpad Revived Integration**: Bundles the official signed standalone [Launchpad Revived](https://github.com/nfzerox/LaunchpadRevived) app (`com.mac.launchpad`) into `/Applications/Launchpad.app` without replacing Apple's stock system `Dock.app` or requiring Dock shims. Devitrify de-vitrifies icons inside both the stock macOS 26/27 Dock (`DOCKTileLayer` / `IconAppearance`) and Launchpad Revived, hot-refreshes Launchpad's in-memory icon cache on `make reload`/`--enable`/`--disable` without killing the resident app or leaking F4 hotkeys, suppresses Spotlight's competing 5-finger pinch gesture automatically when Launchpad Revived's trackpad gesture is enabled, automatically retires legacy Dock-replacement installs, and self-heals `/Applications/Launchpad.app` if removed by a macOS update while preserving user in-app updates.

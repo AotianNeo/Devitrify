@@ -33,6 +33,7 @@ UNAME_BIN=/usr/bin/uname
 ID_BIN=/usr/bin/id
 STAT_BIN=/usr/bin/stat
 KILLALL_BIN=/usr/bin/killall
+OPEN_BIN=/usr/bin/open
 if [ -n "${DEVITRIFY_TOOL_DIR:-}" ]; then
     [ -x "$DEVITRIFY_TOOL_DIR/sysctl" ] && SYSCTL_BIN="$DEVITRIFY_TOOL_DIR/sysctl"
     [ -x "$DEVITRIFY_TOOL_DIR/pgrep" ] && PGREP_BIN="$DEVITRIFY_TOOL_DIR/pgrep"
@@ -40,6 +41,7 @@ if [ -n "${DEVITRIFY_TOOL_DIR:-}" ]; then
     [ -x "$DEVITRIFY_TOOL_DIR/id" ] && ID_BIN="$DEVITRIFY_TOOL_DIR/id"
     [ -x "$DEVITRIFY_TOOL_DIR/stat" ] && STAT_BIN="$DEVITRIFY_TOOL_DIR/stat"
     [ -x "$DEVITRIFY_TOOL_DIR/killall" ] && KILLALL_BIN="$DEVITRIFY_TOOL_DIR/killall"
+    [ -x "$DEVITRIFY_TOOL_DIR/open" ] && OPEN_BIN="$DEVITRIFY_TOOL_DIR/open"
 fi
 
 TRASH_SEQ=0
@@ -135,6 +137,9 @@ if [ -f "$INSTALL_DIR/DevitrifyCore.dylib" ] || [ -f "$INSTALL_DIR/libDevitrify.
                 "$INSTALL_DIR/devitrify-menubar" --restore > /dev/null 2>&1 || true
             fi
 
+            # Gracefully quit standalone Launchpad Revived (SIGTERM restores F4 symbolic hotkeys cleanly)
+            "$KILLALL_BIN" -TERM "Launchpad" > /dev/null 2>&1 || true
+
             launchctl unload "$AGENT_PLIST" > /dev/null 2>&1 || true
             launchctl unload "$LEGACY_LAUNCHPAD_PLIST" > /dev/null 2>&1 || true
             launchctl unload "$USER_DOCK_PLIST" > /dev/null 2>&1 || true
@@ -157,6 +162,8 @@ if [ -f "$INSTALL_DIR/DevitrifyCore.dylib" ] || [ -f "$INSTALL_DIR/libDevitrify.
                 "$INSTALL_DIR/devitrify-agent" \
                 "$INSTALL_DIR/devitrify-refresh" \
                 "$INSTALL_DIR/Dock.app" \
+                "$INSTALL_DIR/Frameworks" \
+                "$INSTALL_DIR/com.apple.Dock.plist" \
                 "$INSTALL_DIR/Launchpad.app" \
                 "$APPLICATIONS_DIR/Launchpad.app" \
                 "$LEGACY_LAUNCHPAD_PLIST" \
@@ -237,8 +244,8 @@ if [ -z "$missing" ]; then
     printf "✅ AMFI is permissive (amfi_get_out_of_my_way, ipc_control_port_options=0, and -arm64e_preview_abi are set).\n"
 else
     new_boot_args=$(printf '%s%s' "$current_boot_args" "$missing" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
-    printf 'Devitrify + Launchpad requires a permissive AMFI so injected dylibs and the re-signed\n'
-    printf 'arm64e Dock work across apps. The following boot argument(s) are missing:%s\n' "$missing"
+    printf 'Devitrify requires a permissive AMFI so injected dylibs work across system and\n'
+    printf 'third-party apps. The following boot argument(s) are missing:%s\n' "$missing"
     printf '\n'
     prompt_tty "Add them to your existing boot-args? [Y/n] " || exit 1
     case "$response" in
@@ -267,13 +274,22 @@ else
     esac
 fi
 
-if ! xcrun --find clang > /dev/null 2>&1 || ! xcrun --find swiftc > /dev/null 2>&1 || ! command -v make > /dev/null 2>&1; then
-    printf 'Devitrify is built from source, which requires the Xcode Command Line Tools (clang, swiftc, make).\n'
+if ! xcrun --find clang > /dev/null 2>&1 || ! command -v make > /dev/null 2>&1; then
+    printf 'Devitrify is built from source, which requires the Xcode Command Line Tools (clang, make).\n'
     printf 'Install them with %s, then re-run this script.\n' '`xcode-select --install`'
     exit 1
 fi
 
 validate_install_dir
+
+# Detect legacy Dock-replacement installation before make install-launchpad cleans INSTALL_DIR.
+had_legacy_dock=0
+if [ -f "$LEGACY_LAUNCHPAD_PLIST" ] || [ -L "$LEGACY_LAUNCHPAD_PLIST" ] || \
+   [ -d "$LEGACY_DIR" ] || [ -f "$USER_DOCK_PLIST" ] || [ -L "$USER_DOCK_PLIST" ] || \
+   [ -f "$INSTALL_DIR/com.apple.Dock.plist" ] || [ -d "$INSTALL_DIR/Dock.app" ] || \
+   [ -d "$INSTALL_DIR/Frameworks" ]; then
+    had_legacy_dock=1
+fi
 
 printf 'Building and installing Devitrify + Launchpad...\n'
 make clean || exit 1
@@ -287,7 +303,7 @@ fi
 sudo rm -f "$INSTALL_DIR/devitrify-menubar" || exit 1
 sudo install -o root -g wheel -m 4755 "./build/devitrify-menubar" "$INSTALL_DIR/devitrify-menubar" || exit 1
 
-# Retire legacy standalone Launchpad agent if present
+# Retire legacy Dock-replacement Launchpad agents/plists and restore Apple's stock Dock.
 if [ -f "$LEGACY_LAUNCHPAD_PLIST" ] || [ -L "$LEGACY_LAUNCHPAD_PLIST" ]; then
     launchctl unload "$LEGACY_LAUNCHPAD_PLIST" > /dev/null 2>&1 || true
     move_to_trash "$LEGACY_LAUNCHPAD_PLIST" || true
@@ -296,8 +312,22 @@ if [ -d "$LEGACY_DIR" ]; then
     launchctl unload "$LEGACY_DIR/com.apple.Dock.plist" > /dev/null 2>&1 || true
     move_to_trash "$LEGACY_DIR" || true
 fi
+if [ -f "$USER_DOCK_PLIST" ] || [ -L "$USER_DOCK_PLIST" ]; then
+    launchctl unload "$USER_DOCK_PLIST" > /dev/null 2>&1 || true
+    move_to_trash "$USER_DOCK_PLIST" || true
+fi
+if [ -f "$INSTALL_DIR/com.apple.Dock.plist" ] || [ -L "$INSTALL_DIR/com.apple.Dock.plist" ]; then
+    launchctl unload "$INSTALL_DIR/com.apple.Dock.plist" > /dev/null 2>&1 || true
+    move_to_trash "$INSTALL_DIR/com.apple.Dock.plist" || true
+fi
+if [ -d "$INSTALL_DIR/Dock.app" ] || [ -L "$INSTALL_DIR/Dock.app" ]; then
+    move_to_trash "$INSTALL_DIR/Dock.app" || true
+fi
+if [ -d "$INSTALL_DIR/Frameworks" ] || [ -L "$INSTALL_DIR/Frameworks" ]; then
+    move_to_trash "$INSTALL_DIR/Frameworks" || true
+fi
 
-printf 'Loading unified Devitrify + Launchpad agent...\n'
+printf 'Loading Devitrify agent...\n'
 mkdir -p "$(dirname "$AGENT_PLIST")" || exit 1
 launchctl unload "$AGENT_PLIST" > /dev/null 2>&1 || true
 cp ./assets/com.devitrify.agent.plist "$AGENT_PLIST" || exit 1
@@ -307,10 +337,15 @@ mkdir -p "$USER_CACHE_DIR" 2>/dev/null || true
 rm -f "$DONE_MARKER"
 launchctl load "$AGENT_PLIST" || exit 1
 
+if [ "$had_legacy_dock" -eq 1 ]; then
+    launchctl load "$SYSTEM_LAUNCHAGENTS_DIR/com.apple.Dock.plist" > /dev/null 2>&1 || true
+    launchctl start com.apple.Dock.agent > /dev/null 2>&1 || true
+fi
+
 if defaults read "$FEATURE_FLAGS" Solarium 2>/dev/null | grep -q "Enabled = 0"; then
-    printf 'Liquid Glass is disabled: glass panels now fall back to frosted glass, and Launchpad is active.\n'
+    printf 'Liquid Glass is disabled: glass panels now fall back to frosted glass, and Launchpad Revived is ready.\n'
 else
-    printf 'Liquid Glass is enabled: refraction is removed from glass, and Launchpad is active. See the README to disable Liquid Glass.\n'
+    printf 'Liquid Glass is enabled: refraction is removed from glass, and Launchpad Revived is ready. See the README to disable Liquid Glass.\n'
 fi
 printf 'Done!\n'
 
@@ -332,4 +367,9 @@ elif [ -x "$INSTALL_DIR/devitrify-refresh" ]; then
     "$INSTALL_DIR/devitrify-refresh"
 elif [ "$(launchctl getenv DYLD_INSERT_LIBRARIES 2>/dev/null || true)" = "$INSTALL_DIR/libDevitrify.dylib" ]; then
     "$KILLALL_BIN" "Siri AI" > /dev/null 2>&1 || true
+fi
+
+# Start standalone Launchpad Revived in the background so menu bar, shortcut, and gestures are immediately available.
+if [ -d "$APPLICATIONS_DIR/Launchpad.app" ]; then
+    "$OPEN_BIN" -g -a "$APPLICATIONS_DIR/Launchpad.app" --args --background > /dev/null 2>&1 || true
 fi

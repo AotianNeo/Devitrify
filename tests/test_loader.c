@@ -596,6 +596,28 @@ static void test_feature_flag_and_sdk_interposers_regressions(void) {
     DV_ASSERT_EQ(1, s_in_solarium_compute_values);
     DV_ASSERT_EQ(true, devitrify_feature_enabled("AppKit", "Unrelated"));
     DV_ASSERT_EQ(0, s_in_solarium_compute_values);
+
+    // 13. Regression: Non-AppKit UI hosts with IconServices loaded (e.g. stock macOS 27.2 Dock)
+    //     must also enable SwiftUICore Solarium compatibility mode, while pure non-UI hosts stay false.
+    atomic_store(&s_appkit_loaded, 0);
+    atomic_store(&s_iconservices_loaded, 1);
+    g_bt_frames[0] = addr_self;
+    g_bt_frames[1] = addr_swiftuicore;
+    g_bt_count = 2;
+    s_in_solarium_compute_values = 0;
+    DV_ASSERT_EQ(true, devitrify_feature_enabled("SwiftUI", "Solarium"));
+    DV_ASSERT_EQ(1, s_in_solarium_compute_values);
+
+    g_bt_frames[1] = addr_appkit;
+    s_in_solarium_compute_values = 0;
+    DV_ASSERT_EQ(false, devitrify_feature_enabled("SwiftUI", "Solarium"));
+    DV_ASSERT_EQ(0, s_in_solarium_compute_values);
+
+    atomic_store(&s_iconservices_loaded, 0);
+    g_bt_frames[1] = addr_swiftuicore;
+    s_in_solarium_compute_values = 0;
+    DV_ASSERT_EQ(false, devitrify_feature_enabled("SwiftUI", "Solarium"));
+    DV_ASSERT_EQ(0, s_in_solarium_compute_values);
 }
 
 static void test_safe_dlopen_core_and_security(void) {

@@ -2,19 +2,17 @@
 # Unified Devitrify + Launchpad Revived login agent.
 # 1. Validates installation and sets DYLD_INSERT_LIBRARIES.
 # 2. Applies the 33pt Solarium menu bar height in WindowServer (with crash circuit breaker).
-# 3. Atomically self-heals /Applications/Launchpad.app if removed by a macOS update.
-# 4. Live-injects DevitrifyCore.dylib into already-running GUI apps and launches the
-#    Launchpad-capable Dock with DynamicDesktop & WindowManager shims (with fallback).
+# 3. Retires any leftover legacy Dock-replacement LaunchAgents and restores Apple's stock Dock.
+# 4. Atomically self-heals /Applications/Launchpad.app if removed by a macOS update or still
+#    holding the legacy com.apple.launchpad.launcher stub, without overwriting user updates.
+# 5. Live-injects DevitrifyCore.dylib into already-running GUI apps.
 
 set -u
 
 INSTALL_DIR=${DEVITRIFY_INSTALL_DIR:-/Users/Shared/.devitrify}
 APPLICATIONS_DIR=${DEVITRIFY_APPLICATIONS_DIR:-/Applications}
 SYSTEM_LAUNCHAGENTS_DIR=${DEVITRIFY_SYSTEM_LAUNCHAGENTS_DIR:-/System/Library/LaunchAgents}
-FEATURE_FLAGS=${DEVITRIFY_FEATURE_FLAGS:-/Library/Preferences/FeatureFlags/Domain/SwiftUI.plist}
 LEGACY_DIR=${DEVITRIFY_LEGACY_DIR:-/Users/Shared/.launchpad}
-# Compatibility: honor Ammonia's BackToCatalinaDock tweak if installed alongside Devitrify.
-AMMONIA_DOCK_TWEAK=${DEVITRIFY_AMMONIA_DOCK_TWEAK:-/private/var/ammonia/core/tweaks/libBackToCatalinaDock.dylib}
 USER_CACHE_DIR=${DEVITRIFY_USER_CACHE_DIR:-$HOME/Library/Caches/com.devitrify}
 USER_DOCK_PLIST=${DEVITRIFY_USER_DOCK_PLIST:-$USER_CACHE_DIR/com.apple.Dock.plist}
 LOCK_DIR=${DEVITRIFY_AGENT_LOCK_DIR:-$USER_CACHE_DIR/agent.lock}
@@ -29,10 +27,6 @@ CP_BIN=/bin/cp
 MV_BIN=/bin/mv
 XATTR_BIN=/usr/bin/xattr
 PLUTIL_BIN=/usr/bin/plutil
-DEFAULTS_BIN=/usr/bin/defaults
-GREP_BIN=/usr/bin/grep
-SW_VERS_BIN=/usr/bin/sw_vers
-CUT_BIN=/usr/bin/cut
 LOGGER_BIN=/usr/bin/logger
 ENV_BIN=/usr/bin/env
 if [ -n "${DEVITRIFY_TOOL_DIR:-}" ]; then
@@ -44,10 +38,6 @@ if [ -n "${DEVITRIFY_TOOL_DIR:-}" ]; then
     [ -x "$DEVITRIFY_TOOL_DIR/mv" ] && MV_BIN="$DEVITRIFY_TOOL_DIR/mv"
     [ -x "$DEVITRIFY_TOOL_DIR/xattr" ] && XATTR_BIN="$DEVITRIFY_TOOL_DIR/xattr"
     [ -x "$DEVITRIFY_TOOL_DIR/plutil" ] && PLUTIL_BIN="$DEVITRIFY_TOOL_DIR/plutil"
-    [ -x "$DEVITRIFY_TOOL_DIR/defaults" ] && DEFAULTS_BIN="$DEVITRIFY_TOOL_DIR/defaults"
-    [ -x "$DEVITRIFY_TOOL_DIR/grep" ] && GREP_BIN="$DEVITRIFY_TOOL_DIR/grep"
-    [ -x "$DEVITRIFY_TOOL_DIR/sw_vers" ] && SW_VERS_BIN="$DEVITRIFY_TOOL_DIR/sw_vers"
-    [ -x "$DEVITRIFY_TOOL_DIR/cut" ] && CUT_BIN="$DEVITRIFY_TOOL_DIR/cut"
     [ -x "$DEVITRIFY_TOOL_DIR/logger" ] && LOGGER_BIN="$DEVITRIFY_TOOL_DIR/logger"
     [ -x "$DEVITRIFY_TOOL_DIR/env" ] && ENV_BIN="$DEVITRIFY_TOOL_DIR/env"
 fi
@@ -137,13 +127,42 @@ if [ -x "$INSTALL_DIR/devitrify-menubar" ] && [ ! -L "$INSTALL_DIR/devitrify-men
     fi
 fi
 
-# Atomically self-heal /Applications/Launchpad.app if a macOS update removed it
-if [ ! -e "$APPLICATIONS_DIR/Launchpad.app" ] && [ ! -L "$APPLICATIONS_DIR/Launchpad.app" ] && \
+# Retire any legacy Dock-replacement plists and restore Apple's stock Dock if present
+legacy_dock_found=0
+for old_plist in "$USER_DOCK_PLIST" "$INSTALL_DIR/com.apple.Dock.plist" "$LEGACY_DIR/com.apple.Dock.plist"; do
+    if [ -f "$old_plist" ] || [ -L "$old_plist" ]; then
+        legacy_dock_found=1
+        "$LAUNCHCTL_BIN" unload "$old_plist" >/dev/null 2>&1 || true
+        rm -f "$old_plist" 2>/dev/null || true
+    fi
+done
+if [ "$legacy_dock_found" -eq 1 ]; then
+    "$LAUNCHCTL_BIN" load "$SYSTEM_LAUNCHAGENTS_DIR/com.apple.Dock.plist" >/dev/null 2>&1 || true
+    "$LAUNCHCTL_BIN" start com.apple.Dock.agent >/dev/null 2>&1 || true
+fi
+
+# Atomically self-heal /Applications/Launchpad.app if removed by a macOS update or still
+# holding the legacy Apple stub (com.apple.launchpad.launcher). Never overwrite standalone
+# Launchpad Revived (com.mac.launchpad) so in-app updates are preserved.
+needs_lp_heal=0
+if [ ! -e "$APPLICATIONS_DIR/Launchpad.app" ] && [ ! -L "$APPLICATIONS_DIR/Launchpad.app" ]; then
+    needs_lp_heal=1
+elif [ -f "$APPLICATIONS_DIR/Launchpad.app/Contents/Info.plist" ] && [ ! -L "$APPLICATIONS_DIR/Launchpad.app" ]; then
+    existing_lp_bid=$("$PLUTIL_BIN" -extract CFBundleIdentifier raw -o - "$APPLICATIONS_DIR/Launchpad.app/Contents/Info.plist" 2>/dev/null || true)
+    if [ "$existing_lp_bid" = "com.apple.launchpad.launcher" ]; then
+        needs_lp_heal=1
+    fi
+fi
+
+if [ "$needs_lp_heal" -eq 1 ] && \
    [ -d "$INSTALL_DIR/Launchpad.app" ] && [ ! -L "$INSTALL_DIR/Launchpad.app" ]; then
     lp_tmp="$APPLICATIONS_DIR/.Launchpad.app.tmp.$$"
     rm -rf "$lp_tmp" 2>/dev/null || true
     if "$CP_BIN" -R "$INSTALL_DIR/Launchpad.app" "$lp_tmp" 2>/dev/null; then
         "$XATTR_BIN" -cr "$lp_tmp" 2>/dev/null || true
+        if [ -e "$APPLICATIONS_DIR/Launchpad.app" ]; then
+            rm -rf "$APPLICATIONS_DIR/Launchpad.app" 2>/dev/null || true
+        fi
         if ! "$MV_BIN" -f "$lp_tmp" "$APPLICATIONS_DIR/Launchpad.app" 2>/dev/null; then
             rm -rf "$lp_tmp" 2>/dev/null || true
             log_err "Failed to move self-healed Launchpad.app into $APPLICATIONS_DIR."
@@ -157,94 +176,6 @@ fi
 if [ -x "$INSTALL_DIR/devitrify-reload" ]; then
     if ! "$ENV_BIN" -u DYLD_INSERT_LIBRARIES "$INSTALL_DIR/devitrify-reload" --login >/dev/null 2>&1; then
         log_err "devitrify-reload --login exited with non-zero status."
-    fi
-fi
-
-# Start the Launchpad-enabled Dock with DynamicDesktop and WindowManager shims
-if [ -x "$INSTALL_DIR/Dock.app/Contents/MacOS/Dock" ] && [ ! -L "$INSTALL_DIR/Dock.app" ]; then
-    dock_ready=1
-    macos_major=$("$SW_VERS_BIN" -productVersion 2>/dev/null | "$CUT_BIN" -d '.' -f 1)
-    case "$macos_major" in
-        ''|*[!0-9]*)
-            log_err "Unable to parse numeric macOS major version ($macos_major); skipping custom Dock."
-            dock_ready=0
-            ;;
-    esac
-    if [ "$dock_ready" -eq 1 ] && [ "$macos_major" -ge 27 ]; then
-        if [ ! -f "$INSTALL_DIR/Frameworks/WindowManagerShim.dylib" ] || \
-           [ ! -d "$INSTALL_DIR/Frameworks/DynamicDesktop.framework" ]; then
-            log_err "Missing macOS 27 Dock shims in $INSTALL_DIR/Frameworks; skipping custom Dock."
-            dock_ready=0
-        fi
-    fi
-
-    if [ "$dock_ready" -eq 1 ]; then
-        dock_plist_dir=$(dirname "$USER_DOCK_PLIST")
-        mkdir -p "$dock_plist_dir" 2>/dev/null || true
-        dock_tmp="${USER_DOCK_PLIST}.tmp.$$"
-        rm -f "$dock_tmp" 2>/dev/null || true
-
-        stage_ok=1
-        if ! "$CP_BIN" "$SYSTEM_LAUNCHAGENTS_DIR/com.apple.Dock.plist" "$dock_tmp" 2>/dev/null; then
-            log_err "Failed to copy $SYSTEM_LAUNCHAGENTS_DIR/com.apple.Dock.plist."
-            stage_ok=0
-        fi
-
-        # Preserve any existing EnvironmentVariables dictionary from Apple's Dock plist
-        if [ "$stage_ok" -eq 1 ]; then
-            if ! "$PLUTIL_BIN" -extract EnvironmentVariables xml1 -o - "$dock_tmp" >/dev/null 2>&1; then
-                if ! "$PLUTIL_BIN" -insert EnvironmentVariables -xml "<dict/>" "$dock_tmp" >/dev/null 2>&1; then
-                    log_err "Failed to insert EnvironmentVariables into staged Dock plist."
-                    stage_ok=0
-                fi
-            fi
-        fi
-
-        if [ "$stage_ok" -eq 1 ]; then
-            if "$DEFAULTS_BIN" read "$FEATURE_FLAGS" Solarium 2>/dev/null | "$GREP_BIN" -q "Enabled = 0" || \
-               [ -f "$AMMONIA_DOCK_TWEAK" ]; then
-                if ! "$PLUTIL_BIN" -replace EnvironmentVariables.FEATUREFLAGS_DISABLED -string "SwiftUI/Solarium" "$dock_tmp" >/dev/null 2>&1; then
-                    log_err "Failed to set FEATUREFLAGS_DISABLED in staged Dock plist."
-                    stage_ok=0
-                fi
-            fi
-        fi
-
-        if [ "$stage_ok" -eq 1 ] && [ "$macos_major" -ge 27 ]; then
-            if ! "$PLUTIL_BIN" -replace EnvironmentVariables.DYLD_FRAMEWORK_PATH -string "$INSTALL_DIR/Frameworks" "$dock_tmp" >/dev/null 2>&1; then
-                log_err "Failed to set DYLD_FRAMEWORK_PATH in staged Dock plist."
-                stage_ok=0
-            fi
-        fi
-
-        if [ "$stage_ok" -eq 1 ]; then
-            if ! "$PLUTIL_BIN" -replace Program -string "$INSTALL_DIR/Dock.app/Contents/MacOS/Dock" "$dock_tmp" >/dev/null 2>&1; then
-                log_err "Failed to set Program in staged Dock plist."
-                stage_ok=0
-            fi
-        fi
-
-        if [ "$stage_ok" -eq 1 ]; then
-            if ! "$PLUTIL_BIN" -lint "$dock_tmp" >/dev/null 2>&1; then
-                log_err "Staged Dock plist failed plutil -lint; keeping stock system Dock."
-                stage_ok=0
-            fi
-        fi
-
-        if [ "$stage_ok" -eq 1 ] && "$MV_BIN" -f "$dock_tmp" "$USER_DOCK_PLIST" 2>/dev/null; then
-            "$LAUNCHCTL_BIN" unload "$LEGACY_DIR/com.apple.Dock.plist" >/dev/null 2>&1 || true
-            "$LAUNCHCTL_BIN" unload "$INSTALL_DIR/com.apple.Dock.plist" >/dev/null 2>&1 || true
-            "$LAUNCHCTL_BIN" unload "$USER_DOCK_PLIST" >/dev/null 2>&1 || true
-            if "$LAUNCHCTL_BIN" load "$USER_DOCK_PLIST" >/dev/null 2>&1; then
-                "$LAUNCHCTL_BIN" start com.apple.Dock.agent >/dev/null 2>&1 || true
-            else
-                log_err "Failed to load $USER_DOCK_PLIST; falling back to system Dock."
-                "$LAUNCHCTL_BIN" load "$SYSTEM_LAUNCHAGENTS_DIR/com.apple.Dock.plist" >/dev/null 2>&1 || true
-                "$LAUNCHCTL_BIN" start com.apple.Dock.agent >/dev/null 2>&1 || true
-            fi
-        else
-            rm -f "$dock_tmp" 2>/dev/null || true
-        fi
     fi
 fi
 

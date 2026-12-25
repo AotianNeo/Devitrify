@@ -334,8 +334,13 @@ static bool devitrify_feature_enabled(const char *domain, const char *feature) {
         }
         if (!strcmp(domain, "SwiftUI") && !strcmp(feature, "Solarium")) {
             bool result = false;
-            if (atomic_load_explicit(&s_appkit_loaded, memory_order_acquire) &&
-                devitrify_caller_is_swiftuicore()) {
+            int has_ui_host = atomic_load_explicit(&s_appkit_loaded, memory_order_acquire);
+#if !defined(__x86_64__) || defined(DEVITRIFY_TESTING)
+            if (!has_ui_host) {
+                has_ui_host = atomic_load_explicit(&s_iconservices_loaded, memory_order_acquire);
+            }
+#endif
+            if (has_ui_host && devitrify_caller_is_swiftuicore()) {
                 s_in_solarium_compute_values = 1;
                 result = true;
             }

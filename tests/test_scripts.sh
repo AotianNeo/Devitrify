@@ -62,12 +62,22 @@ EOF
     chmod +x "$SANDBOX_INSTALL_DIR/devitrify-menubar"
 }
 
-setup_fake_dock_and_shims() {
-    mkdir -p "$SANDBOX_INSTALL_DIR/Dock.app/Contents/MacOS" \
-             "$SANDBOX_INSTALL_DIR/Frameworks/DynamicDesktop.framework"
-    printf '#!/bin/sh\nexit 0\n' > "$SANDBOX_INSTALL_DIR/Dock.app/Contents/MacOS/Dock"
-    chmod +x "$SANDBOX_INSTALL_DIR/Dock.app/Contents/MacOS/Dock"
-    : > "$SANDBOX_INSTALL_DIR/Frameworks/WindowManagerShim.dylib"
+write_fake_launchpad_bundle() {
+    local dst="$1"
+    local bid="$2"
+    local marker="$3"
+    mkdir -p "$dst/Contents"
+    cat > "$dst/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>${bid}</string>
+</dict>
+</plist>
+EOF
+    printf '%s\n' "$marker" > "$dst/Contents/marker"
 }
 
 plist_extract_raw() {
@@ -149,7 +159,6 @@ test_agent_safe_mode_disables_and_exits() {
     setup_agent_stubs "27.2" "1"
     setup_fake_reload_bin
     setup_fake_menubar_bin
-    setup_fake_dock_and_shims
     setup_default_dock_plist
 
     run_in_sandbox "$AGENT"
@@ -158,7 +167,7 @@ test_agent_safe_mode_disables_and_exits() {
     assert_file_not_contains "$SANDBOX_CALLS_LOG" "launchctl setenv"
     assert_file_not_contains "$SANDBOX_CALLS_LOG" "devitrify-menubar"
     assert_file_not_contains "$SANDBOX_CALLS_LOG" "devitrify-reload"
-    assert_not_exists "$SANDBOX_USER_DOCK_PLIST"
+    assert_file_not_contains "$SANDBOX_CALLS_LOG" "launchctl load"
 }
 
 test_agent_missing_libdevitrify_refuses_setenv() {
@@ -333,140 +342,56 @@ test_agent_launchpad_atomic_self_heal_and_failure_cleanup() {
     assert_file_contains "$SANDBOX_CALLS_LOG" "Failed to copy Launchpad.app"
 }
 
-test_agent_launchpad_not_overwritten_when_present() {
+test_agent_launchpad_not_overwritten_when_standalone_present() {
     setup_agent_stubs "27.2" "0"
-    mkdir -p "$SANDBOX_INSTALL_DIR/Launchpad.app/Contents"
-    printf 'backup\n' > "$SANDBOX_INSTALL_DIR/Launchpad.app/Contents/marker"
-    mkdir -p "$SANDBOX_APPS_DIR/Launchpad.app/Contents"
-    printf 'existing\n' > "$SANDBOX_APPS_DIR/Launchpad.app/Contents/marker"
+    write_fake_launchpad_bundle "$SANDBOX_INSTALL_DIR/Launchpad.app" "com.mac.launchpad" "backup"
+    write_fake_launchpad_bundle "$SANDBOX_APPS_DIR/Launchpad.app" "com.mac.launchpad" "user-updated"
 
     run_in_sandbox "$AGENT"
     assert_exit 0
-    assert_file_contains "$SANDBOX_APPS_DIR/Launchpad.app/Contents/marker" "existing"
+    assert_file_contains "$SANDBOX_APPS_DIR/Launchpad.app/Contents/marker" "user-updated"
     assert_file_not_contains "$SANDBOX_CALLS_LOG" "xattr"
 }
 
-test_agent_dock_macos_27_user_plist_and_preserves_env_vars() {
+test_agent_launchpad_upgrades_legacy_stub() {
     setup_agent_stubs "27.2" "0"
-    make_recording_stub defaults 0 "{ Enabled = 0; }"
-    setup_fake_dock_and_shims
-    setup_default_dock_plist "	<key>EnvironmentVariables</key><dict><key>APPLE_DEFAULT</key><string>1</string></dict>"
+    write_fake_launchpad_bundle "$SANDBOX_INSTALL_DIR/Launchpad.app" "com.mac.launchpad" "standalone-1.0"
+    write_fake_launchpad_bundle "$SANDBOX_APPS_DIR/Launchpad.app" "com.apple.launchpad.launcher" "legacy-stub"
+
+    run_in_sandbox "$AGENT"
+    assert_exit 0
+    assert_file_contains "$SANDBOX_APPS_DIR/Launchpad.app/Contents/marker" "standalone-1.0"
+    assert_eq "com.mac.launchpad" \
+        "$(plist_extract_raw "$SANDBOX_APPS_DIR/Launchpad.app/Contents/Info.plist" "CFBundleIdentifier")"
+    assert_file_contains "$SANDBOX_CALLS_LOG" "xattr -cr $SANDBOX_APPS_DIR/.Launchpad.app.tmp."
+}
+
+test_agent_retires_legacy_dock_plists_and_restores_stock_dock() {
+    setup_agent_stubs "27.2" "0"
+    setup_default_dock_plist
+    mkdir -p "$SANDBOX_USER_CACHE_DIR" "$SANDBOX_LEGACY_DIR"
+    : > "$SANDBOX_USER_DOCK_PLIST"
+    : > "$SANDBOX_INSTALL_DIR/com.apple.Dock.plist"
+    : > "$SANDBOX_LEGACY_DIR/com.apple.Dock.plist"
 
     run_in_sandbox "$AGENT"
     assert_exit 0
 
-    # Regression: Dock plist is written to per-user cache path, NOT shared $INSTALL_DIR/com.apple.Dock.plist
+    assert_not_exists "$SANDBOX_USER_DOCK_PLIST"
     assert_not_exists "$SANDBOX_INSTALL_DIR/com.apple.Dock.plist"
-    assert_file_exists "$SANDBOX_USER_DOCK_PLIST"
-    if ! /usr/bin/plutil -lint "$SANDBOX_USER_DOCK_PLIST" >/dev/null 2>&1; then
-        fail_msg "generated per-user com.apple.Dock.plist failed plutil -lint"
-    fi
-    assert_eq "$SANDBOX_INSTALL_DIR/Dock.app/Contents/MacOS/Dock" \
-        "$(plist_extract_raw "$SANDBOX_USER_DOCK_PLIST" "Program")"
-    assert_eq "SwiftUI/Solarium" \
-        "$(plist_extract_raw "$SANDBOX_USER_DOCK_PLIST" "EnvironmentVariables.FEATUREFLAGS_DISABLED")"
-    assert_eq "$SANDBOX_INSTALL_DIR/Frameworks" \
-        "$(plist_extract_raw "$SANDBOX_USER_DOCK_PLIST" "EnvironmentVariables.DYLD_FRAMEWORK_PATH")"
-    # Regression: existing Apple EnvironmentVariables must be preserved!
-    assert_eq "1" \
-        "$(plist_extract_raw "$SANDBOX_USER_DOCK_PLIST" "EnvironmentVariables.APPLE_DEFAULT")"
-
+    assert_not_exists "$SANDBOX_LEGACY_DIR/com.apple.Dock.plist"
+    assert_file_contains "$SANDBOX_CALLS_LOG" "launchctl unload $SANDBOX_USER_DOCK_PLIST"
+    assert_file_contains "$SANDBOX_CALLS_LOG" "launchctl unload $SANDBOX_INSTALL_DIR/com.apple.Dock.plist"
+    assert_file_contains "$SANDBOX_CALLS_LOG" "launchctl unload $SANDBOX_LEGACY_DIR/com.apple.Dock.plist"
     assert_call_order "$SANDBOX_CALLS_LOG" \
         "launchctl unload $SANDBOX_USER_DOCK_PLIST" \
-        "launchctl load $SANDBOX_USER_DOCK_PLIST"
+        "launchctl load $SANDBOX_SYS_LA_DIR/com.apple.Dock.plist"
     assert_call_order "$SANDBOX_CALLS_LOG" \
-        "launchctl load $SANDBOX_USER_DOCK_PLIST" \
+        "launchctl load $SANDBOX_SYS_LA_DIR/com.apple.Dock.plist" \
         "launchctl start com.apple.Dock.agent"
 }
 
-test_agent_dock_macos_26_omits_dyld_framework_path() {
-    setup_agent_stubs "26.4" "0"
-    make_recording_stub defaults 1 ""
-    mkdir -p "$SANDBOX_INSTALL_DIR/Dock.app/Contents/MacOS"
-    printf '#!/bin/sh\nexit 0\n' > "$SANDBOX_INSTALL_DIR/Dock.app/Contents/MacOS/Dock"
-    chmod +x "$SANDBOX_INSTALL_DIR/Dock.app/Contents/MacOS/Dock"
-    setup_default_dock_plist
-
-    run_in_sandbox "$AGENT"
-    assert_exit 0
-
-    assert_file_exists "$SANDBOX_USER_DOCK_PLIST"
-    if ! /usr/bin/plutil -lint "$SANDBOX_USER_DOCK_PLIST" >/dev/null 2>&1; then
-        fail_msg "macOS 26 Dock plist failed plutil -lint"
-    fi
-    assert_eq "$SANDBOX_INSTALL_DIR/Dock.app/Contents/MacOS/Dock" \
-        "$(plist_extract_raw "$SANDBOX_USER_DOCK_PLIST" "Program")"
-    if /usr/bin/plutil -extract EnvironmentVariables.DYLD_FRAMEWORK_PATH raw -o - "$SANDBOX_USER_DOCK_PLIST" >/dev/null 2>&1; then
-        fail_msg "macOS 26 must not set DYLD_FRAMEWORK_PATH"
-    fi
-    if /usr/bin/plutil -extract EnvironmentVariables.FEATUREFLAGS_DISABLED raw -o - "$SANDBOX_USER_DOCK_PLIST" >/dev/null 2>&1; then
-        fail_msg "Solarium enabled without Ammonia tweak must not set FEATUREFLAGS_DISABLED"
-    fi
-}
-
-test_agent_dock_ammonia_tweak_sets_featureflags_disabled() {
-    setup_agent_stubs "27.2" "0"
-    make_recording_stub defaults 1 ""
-    : > "$SANDBOX_AMMONIA_TWEAK"
-    setup_fake_dock_and_shims
-    setup_default_dock_plist
-
-    run_in_sandbox "$AGENT"
-    assert_exit 0
-    assert_eq "SwiftUI/Solarium" \
-        "$(plist_extract_raw "$SANDBOX_USER_DOCK_PLIST" "EnvironmentVariables.FEATUREFLAGS_DISABLED")"
-}
-
-test_agent_dock_macos_27_missing_shims_skips_dock() {
-    setup_agent_stubs "27.2" "0"
-    mkdir -p "$SANDBOX_INSTALL_DIR/Dock.app/Contents/MacOS"
-    printf '#!/bin/sh\nexit 0\n' > "$SANDBOX_INSTALL_DIR/Dock.app/Contents/MacOS/Dock"
-    chmod +x "$SANDBOX_INSTALL_DIR/Dock.app/Contents/MacOS/Dock"
-    setup_default_dock_plist
-
-    run_in_sandbox "$AGENT"
-    assert_exit 0
-    assert_not_exists "$SANDBOX_USER_DOCK_PLIST"
-    assert_file_not_contains "$SANDBOX_CALLS_LOG" "launchctl load"
-    assert_file_contains "$SANDBOX_CALLS_LOG" "Missing macOS 27 Dock shims"
-}
-
-test_agent_dock_non_numeric_macos_skips_dock() {
-    setup_agent_stubs "unknown" "0"
-    setup_fake_dock_and_shims
-    setup_default_dock_plist
-
-    run_in_sandbox "$AGENT"
-    assert_exit 0
-    assert_not_exists "$SANDBOX_USER_DOCK_PLIST"
-    assert_file_not_contains "$SANDBOX_CALLS_LOG" "launchctl load"
-    assert_file_contains "$SANDBOX_CALLS_LOG" "Unable to parse numeric macOS major version"
-}
-
-test_agent_dock_load_failure_falls_back_to_system_dock() {
-    setup_agent_stubs "27.2" "0"
-    setup_fake_dock_and_shims
-    setup_default_dock_plist
-    write_stub launchctl <<'EOF'
-printf "launchctl" >> "$SANDBOX_CALLS_LOG"
-for a in "$@"; do printf " %s" "$a" >> "$SANDBOX_CALLS_LOG"; done
-printf "\n" >> "$SANDBOX_CALLS_LOG"
-if [ "${1:-}" = "load" ] && [ "${2:-}" = "$DEVITRIFY_USER_DOCK_PLIST" ]; then
-    exit 1
-fi
-exit 0
-EOF
-
-    run_in_sandbox "$AGENT"
-    assert_exit 0
-    assert_call_order "$SANDBOX_CALLS_LOG" \
-        "launchctl load $SANDBOX_USER_DOCK_PLIST" \
-        "launchctl load $SANDBOX_SYS_LA_DIR/com.apple.Dock.plist" \
-        "failed custom Dock load must fall back to system Dock plist"
-    assert_file_contains "$SANDBOX_CALLS_LOG" "falling back to system Dock"
-}
-
-test_agent_skips_dock_when_not_installed() {
+test_agent_skips_dock_restore_when_no_legacy_plist() {
     setup_agent_stubs "27.2" "0"
     setup_default_dock_plist
 
@@ -600,6 +525,36 @@ test_makefile_disable_enable_status_no_rebuild_and_clean_unique_trash() {
     assert_ne "0" "$LAST_EXIT" "make disable without installed reload binary must fail"
 }
 
+test_makefile_install_launchpad_preserves_signature_and_retires_legacy() {
+    local fake_build="$SANDBOX/mk-build"
+    mkdir -p "$SANDBOX_INSTALL_DIR/Dock.app/Contents/MacOS" \
+             "$SANDBOX_INSTALL_DIR/Frameworks/DynamicDesktop.framework"
+    : > "$SANDBOX_INSTALL_DIR/Dock.app/Contents/MacOS/Dock"
+    : > "$SANDBOX_INSTALL_DIR/com.apple.Dock.plist"
+
+    run_in_sandbox /usr/bin/make -C "$REPO_ROOT" \
+        ARCHS="-arch arm64" LOADER_ARCHS="-arch arm64" \
+        BUILD_DIR="$fake_build" \
+        INSTALL_DIR="$SANDBOX_INSTALL_DIR" \
+        APPLICATIONS_DIR="$SANDBOX_APPS_DIR" \
+        install-launchpad
+    assert_exit 0 "make install-launchpad in sandbox must succeed"
+
+    assert_file_exists "$SANDBOX_APPS_DIR/Launchpad.app/Contents/Info.plist"
+    assert_file_exists "$SANDBOX_INSTALL_DIR/Launchpad.app/Contents/Info.plist"
+    assert_eq "com.mac.launchpad" \
+        "$(plist_extract_raw "$SANDBOX_APPS_DIR/Launchpad.app/Contents/Info.plist" "CFBundleIdentifier")"
+    if ! env -u DYLD_INSERT_LIBRARIES /usr/bin/codesign --verify --deep --strict "$SANDBOX_APPS_DIR/Launchpad.app" >/dev/null 2>&1; then
+        fail_msg "installed Launchpad.app code signature was not preserved"
+    fi
+    if ! env -u DYLD_INSERT_LIBRARIES /usr/bin/codesign --verify --deep --strict "$SANDBOX_INSTALL_DIR/Launchpad.app" >/dev/null 2>&1; then
+        fail_msg "backup Launchpad.app code signature was not preserved"
+    fi
+    assert_not_exists "$SANDBOX_INSTALL_DIR/Dock.app"
+    assert_not_exists "$SANDBOX_INSTALL_DIR/Frameworks"
+    assert_not_exists "$SANDBOX_INSTALL_DIR/com.apple.Dock.plist"
+}
+
 printf '=== Running Script, Static & Makefile Tests (tests/test_scripts.sh) ===\n'
 run_test test_static_shell_syntax_all_scripts
 run_test test_static_shellcheck_zero_warnings_all_scripts
@@ -613,19 +568,16 @@ run_test test_agent_menubar_stable_windowserver_runs_once
 run_test test_agent_menubar_restarted_windowserver_retries_once
 run_test test_agent_menubar_nonzero_exit_trips_circuit_breaker
 run_test test_agent_launchpad_atomic_self_heal_and_failure_cleanup
-run_test test_agent_launchpad_not_overwritten_when_present
-run_test test_agent_dock_macos_27_user_plist_and_preserves_env_vars
-run_test test_agent_dock_macos_26_omits_dyld_framework_path
-run_test test_agent_dock_ammonia_tweak_sets_featureflags_disabled
-run_test test_agent_dock_macos_27_missing_shims_skips_dock
-run_test test_agent_dock_non_numeric_macos_skips_dock
-run_test test_agent_dock_load_failure_falls_back_to_system_dock
-run_test test_agent_skips_dock_when_not_installed
+run_test test_agent_launchpad_not_overwritten_when_standalone_present
+run_test test_agent_launchpad_upgrades_legacy_stub
+run_test test_agent_retires_legacy_dock_plists_and_restores_stock_dock
+run_test test_agent_skips_dock_restore_when_no_legacy_plist
 run_test test_refresh_safe_mode
 run_test test_refresh_no_args_and_strips_dyld
 run_test test_refresh_status_aliases_and_extra_args_forwarded
 run_test test_refresh_passthrough_and_exit_code_propagation
 run_test test_refresh_missing_reload_binary_friendly_error
 run_test test_makefile_disable_enable_status_no_rebuild_and_clean_unique_trash
+run_test test_makefile_install_launchpad_preserves_signature_and_retires_legacy
 
 print_summary "test_scripts.sh"

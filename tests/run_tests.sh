@@ -1,7 +1,7 @@
 #!/bin/bash
 # Unified hermetic test runner for Devitrify (GNU bash 3.2 compatible).
 # Usage: ./tests/run_tests.sh [--allow-missing] [suite...]
-# Suites: static cli scripts shims loader reload menubar core
+# Suites: static cli scripts loader reload menubar core
 
 set -u
 
@@ -22,7 +22,7 @@ REQUESTED_SUITES=()
 
 usage() {
     printf 'Usage: %s [--allow-missing] [suite...]\n' "$0" >&2
-    printf 'Suites: static cli scripts shims loader reload menubar core\n' >&2
+    printf 'Suites: static cli scripts loader reload menubar core\n' >&2
 }
 
 while [ "$#" -gt 0 ]; do
@@ -35,7 +35,7 @@ while [ "$#" -gt 0 ]; do
             usage
             exit 0
             ;;
-        static|cli|scripts|shims|loader|reload|menubar|core)
+        static|cli|scripts|loader|reload|menubar|core)
             REQUESTED_SUITES[${#REQUESTED_SUITES[@]}]="$1"
             shift
             ;;
@@ -48,7 +48,7 @@ while [ "$#" -gt 0 ]; do
 done
 
 if [ "${#REQUESTED_SUITES[@]}" -eq 0 ]; then
-    REQUESTED_SUITES=(static cli scripts shims loader reload menubar core)
+    REQUESTED_SUITES=(static cli scripts loader reload menubar core)
 fi
 
 SUITE_NAMES=()
@@ -179,9 +179,6 @@ for suite in "${REQUESTED_SUITES[@]}"; do
             ;;
         scripts)
             run_shell_suite "scripts" "$REPO_ROOT/tests/test_scripts.sh"
-            ;;
-        shims)
-            run_shell_suite "shims" "$REPO_ROOT/tests/test_shims.sh"
             ;;
         loader)
             run_compiled_suite "loader" "$REPO_ROOT/tests/test_loader.c" \

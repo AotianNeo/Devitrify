@@ -85,6 +85,7 @@ static int dv_rl_spawn_cmd(const char *const argv[], bool quiet);
 #define BYPASS_DIR INSTALL_DIR "/crash-bypass"
 #endif
 #define NOTIFY_NAME "com.aotianneo.devitrify.reload"
+#define NOTIFY_REFRESH_ICONS_NAME "com.aotianneo.devitrify.refreshIcons"
 
 static int spawn_cmd_no_dyld(const char *const argv[], bool quiet) {
 #ifdef DEVITRIFY_TESTING
@@ -108,6 +109,7 @@ static int spawn_cmd_no_dyld(const char *const argv[], bool quiet) {
     posix_spawn_file_actions_t actions;
     posix_spawn_file_actions_t *act_ptr = NULL;
     if (quiet && posix_spawn_file_actions_init(&actions) == 0) {
+        posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
         posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
         act_ptr = &actions;
     }
@@ -349,6 +351,17 @@ static void restart_siri_ai(void) {
     (void)spawn_cmd_no_dyld(kill_siri_ai, true);
 }
 
+static void restart_menubar_agent(void) {
+    // Restart macOS 27+ MenuBarAgent (launchd KeepAlive=true) after launchd's
+    // DYLD_INSERT_LIBRARIES and reload/current are ready so it boots with the
+    // monotonic max-height patch active from frame 0 and forces every running
+    // status bar app — including uninjected / Hardened Runtime / nested LoginItem
+    // helpers — to reconnect and receive the true per-display menu bar height
+    // (e.g. 24pt on external monitors). Ignore non-zero exit on older macOS.
+    const char *kill_mba[] = { "/usr/bin/killall", "MenuBarAgent", NULL };
+    (void)spawn_cmd_no_dyld(kill_mba, true);
+}
+
 static void restart_iconservicesagent_only(void) {
     // Never run `launchctl bootout` on com.apple.iconservices.iconservicesagent.plist:
     // booting out the LaunchAgent tears down the "com.apple.iconservices" Mach port in launchd,
@@ -367,8 +380,39 @@ static void restart_iconservicesagent_only(void) {
     }
 }
 
+static bool is_launchpad_revived_running(void) {
+    @autoreleasepool {
+#ifdef DEVITRIFY_TESTING
+        NSArray *apps = dv_rl_running_apps();
+        for (NSRunningApplication *app in apps) {
+            if ([app.bundleIdentifier isEqualToString:@"com.mac.launchpad"]) {
+                return true;
+            }
+        }
+        return false;
+#else
+        NSArray<NSRunningApplication *> *apps =
+            [NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.mac.launchpad"];
+        return apps.count > 0;
+#endif
+    }
+}
+
+static void clear_launchpad_db_image_cache(const char *db_path) {
+    if (!db_path || !db_path[0] || access(db_path, F_OK) != 0) return;
+    const char *sql_stmt =
+        "PRAGMA wal_checkpoint(TRUNCATE); "
+        "UPDATE image_cache SET size_big=0, size_mini=0, image_data=NULL, image_data_mini=NULL; "
+        "PRAGMA wal_checkpoint(TRUNCATE);";
+    const char *sql_argv[] = { "/usr/bin/sqlite3", "-init", "/dev/null", db_path, sql_stmt, NULL };
+    (void)spawn_cmd_no_dyld(sql_argv, true);
+}
+
 static void purge_and_refresh_icons(void) {
-    const char *kill_initial[] = { "/usr/bin/killall", "-9", "iconservicesagent", "DockHelper", "Launchpad", NULL };
+    // Never SIGKILL standalone Launchpad Revived (com.mac.launchpad): doing so drops its
+    // resident menu bar/gesture process and skips SIGTERM cleanup of suppressed F4 hotkeys.
+    // Instead, refresh running Launchpad Revived in-process via NOTIFY_REFRESH_ICONS_NAME.
+    const char *kill_initial[] = { "/usr/bin/killall", "-9", "iconservicesagent", "DockHelper", NULL };
     (void)spawn_cmd_no_dyld(kill_initial, true);
 
     char cache_dir[PATH_MAX];
@@ -376,6 +420,19 @@ static void purge_and_refresh_icons(void) {
     bool has_cache_dir = (cache_len > 0 && cache_len <= sizeof(cache_dir));
     if (has_cache_dir) {
         clear_iconservices_cache_dirs(cache_dir);
+    }
+
+    bool lp_running = is_launchpad_revived_running();
+    if (!lp_running) {
+        const char *home = getenv("HOME");
+        if (home && home[0]) {
+            char lp_revived_db[PATH_MAX];
+            int rn = snprintf(lp_revived_db, sizeof(lp_revived_db),
+                              "%s/Library/Application Support/LaunchpadRevived/db", home);
+            if (rn > 0 && (size_t)rn < sizeof(lp_revived_db)) {
+                clear_launchpad_db_image_cache(lp_revived_db);
+            }
+        }
     }
 
     char user_dir[PATH_MAX];
@@ -386,13 +443,8 @@ static void purge_and_refresh_icons(void) {
         if (n <= 0 || (size_t)n >= sizeof(lp_db) || access(lp_db, F_OK) != 0) {
             n = snprintf(lp_db, sizeof(lp_db), "%s0/com.apple.dock.launchpad/db/db", user_dir);
         }
-        if (n > 0 && (size_t)n < sizeof(lp_db) && access(lp_db, F_OK) == 0) {
-            const char *sql_stmt =
-                "PRAGMA wal_checkpoint(TRUNCATE); "
-                "UPDATE image_cache SET size_big=0, size_mini=0, image_data=NULL, image_data_mini=NULL; "
-                "PRAGMA wal_checkpoint(TRUNCATE);";
-            const char *sql_argv[] = { "/usr/bin/sqlite3", lp_db, sql_stmt, NULL };
-            (void)spawn_cmd_no_dyld(sql_argv, true);
+        if (n > 0 && (size_t)n < sizeof(lp_db)) {
+            clear_launchpad_db_image_cache(lp_db);
         }
     }
 
@@ -421,6 +473,9 @@ static void purge_and_refresh_icons(void) {
     const char *kill_dock[] = { "/usr/bin/killall", "Dock", NULL };
     (void)spawn_cmd_no_dyld(kill_finder, true);
     (void)spawn_cmd_no_dyld(kill_dock, true);
+    if (lp_running) {
+        notify_post(NOTIFY_REFRESH_ICONS_NAME);
+    }
     restart_siri_ai();
 }
 
@@ -1179,6 +1234,7 @@ int main(int argc, char **argv) {
         scan_or_inject_running_apps(new_dylib_path, 1, &injected, &uninjected);
         const char *kill_la[] = { "/usr/bin/killall", "LocalAuthenticationRemoteService", NULL };
         (void)spawn_cmd_no_dyld(kill_la, true);
+        restart_menubar_agent();
         if (mode_login) {
             restart_iconservicesagent_only();
             restart_siri_ai();

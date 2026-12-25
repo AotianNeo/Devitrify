@@ -124,12 +124,22 @@ static int g_notify_register_calls = 0;
 static int g_notify_register_status = NOTIFY_STATUS_OK;
 static NSString *g_notify_last_name = nil;
 static notify_handler_t g_notify_last_block = nil;
+static NSMutableArray<NSString *> *g_notify_names = nil;
+static NSMutableDictionary<NSString *, notify_handler_t> *g_notify_blocks = nil;
 
 static int dv_stub_notify_register_dispatch(const char *name, int *out_token, dispatch_queue_t queue, notify_handler_t handler) {
     (void)queue;
     g_notify_register_calls++;
     g_notify_last_name = name ? [NSString stringWithUTF8String:name] : nil;
     g_notify_last_block = [handler copy];
+    if (!g_notify_names) g_notify_names = [NSMutableArray array];
+    if (!g_notify_blocks) g_notify_blocks = [NSMutableDictionary dictionary];
+    if (g_notify_last_name) {
+        [g_notify_names addObject:g_notify_last_name];
+        if (g_notify_last_block) {
+            g_notify_blocks[g_notify_last_name] = g_notify_last_block;
+        }
+    }
     if (out_token) *out_token = 42 + g_notify_register_calls;
     return g_notify_register_status;
 }
@@ -155,8 +165,20 @@ static void dv_test_reset_state(void) {
     s_dv_test_exe_path = nil;
     s_dv_test_bundle_id = nil;
     s_dv_test_trackpad_defaults_class = Nil;
+    s_dv_test_launchpad_app_path = nil;
+    s_dv_test_launchpad_pinch_override = -1;
     s_dv_test_icon_manager_class = Nil;
     s_dv_test_ifimage_class = Nil;
+    s_dv_test_modern_floor_class = Nil;
+    s_dv_test_dock_dark_override = -1;
+    s_dv_test_dock_reduce_transparency_override = -1;
+    s_dv_test_dock_increase_contrast_override = -1;
+    s_dv_test_dock_reduce_desktop_tinting_override = -1;
+    s_dv_test_status_bar_window_class = Nil;
+    s_dv_test_screens = nil;
+    s_dv_test_display_id_from_uuid = NULL;
+    s_dv_test_use_nsapp_override = NO;
+    s_dv_test_nsapp_override = nil;
     s_dv_test_notify_register_dispatch = NULL;
     s_dv_test_reload_dlopen = NULL;
 
@@ -175,6 +197,8 @@ static void dv_test_reset_state(void) {
     s_in_isicon_retry = 0;
     s_in_composite_image_wrap = 0;
     s_in_tile_set_image = 0;
+    s_in_modern_floor_update = 0;
+    s_in_refresh_statusbar_windows = 0;
 
     s_orig_boolForKey = NULL;
     s_orig_shadowOptions = NULL;
@@ -183,6 +207,7 @@ static void dv_test_reset_state(void) {
     s_orig_screen_revealedMenuBarHeight = NULL;
     s_orig_screen_restingMenuBarHeight = NULL;
     s_orig_screen_layoutForcingRevealedMenuBarHeight = NULL;
+    s_orig_statusBarWindow_setMenuBarHeight = NULL;
     s_orig_sdf_effect_setKeyColor = NULL;
     s_orig_sdf_effect_setFillColor = NULL;
     s_orig_filterWithType = NULL;
@@ -212,8 +237,15 @@ static void dv_test_reset_state(void) {
     s_orig_iconAppearance_iconDesc = NULL;
     s_orig_iconAppearance_mitigatedDesc = NULL;
     s_orig_tileLayer_setGlassBgStyle = NULL;
+    s_orig_tileLayer_setImage2 = NULL;
+    s_orig_tileLayer_setImageFilter = NULL;
     s_orig_tileLayer_setImageSDF = NULL;
+    s_orig_tileLayer_setImageFilterSDF = NULL;
     s_orig_tileLayer_setReplacementAppImage = NULL;
+    s_orig_tileLayer_setReplacementAppImageFilter = NULL;
+    s_orig_tileLayer_setReplacementExtraImageFilter = NULL;
+    s_orig_modernFloor_setFrame = NULL;
+    s_orig_modernFloor_layoutSublayers = NULL;
 
     g_loader_disabled_calls = 0;
     g_loader_disabled_last = -1;
@@ -222,6 +254,8 @@ static void dv_test_reset_state(void) {
     g_notify_register_status = NOTIFY_STATUS_OK;
     g_notify_last_name = nil;
     g_notify_last_block = nil;
+    g_notify_names = [NSMutableArray array];
+    g_notify_blocks = [NSMutableDictionary dictionary];
     g_reload_dlopen_calls = 0;
     g_reload_dlopen_last_path = nil;
     g_reload_dlopen_last_mode = 0;
@@ -922,13 +956,33 @@ static void dv_fake_orig_tile_setGlass(id self, SEL _cmd, NSUInteger style) {
     g_tile_last_style = style;
     g_tile_orig_calls++;
 }
+static void dv_fake_orig_tile_setImage2(id self, SEL _cmd, CGImageRef img, NSUInteger style) {
+    (void)self; (void)_cmd; (void)img;
+    g_tile_last_style = style;
+    g_tile_orig_calls++;
+}
+static void dv_fake_orig_tile_setImageFilter(id self, SEL _cmd, CGImageRef img, NSUInteger style, id filter) {
+    (void)self; (void)_cmd; (void)img; (void)filter;
+    g_tile_last_style = style;
+    g_tile_orig_calls++;
+}
 static void dv_fake_orig_tile_setImageSDF(id self, SEL _cmd, CGImageRef img, NSUInteger style, id sdf) {
     (void)self; (void)_cmd; (void)img; (void)sdf;
     g_tile_last_style = style;
     g_tile_orig_calls++;
 }
+static void dv_fake_orig_tile_setImageFilterSDF(id self, SEL _cmd, CGImageRef img, NSUInteger style, id filter, id sdf) {
+    (void)self; (void)_cmd; (void)img; (void)filter; (void)sdf;
+    g_tile_last_style = style;
+    g_tile_orig_calls++;
+}
 static void dv_fake_orig_tile_setReplacement(id self, SEL _cmd, CGImageRef img, NSUInteger style) {
     (void)self; (void)_cmd; (void)img;
+    g_tile_last_style = style;
+    g_tile_orig_calls++;
+}
+static void dv_fake_orig_tile_setReplacementFilter(id self, SEL _cmd, CGImageRef img, NSUInteger style, id filter) {
+    (void)self; (void)_cmd; (void)img; (void)filter;
     g_tile_last_style = style;
     g_tile_orig_calls++;
 }
@@ -2605,9 +2659,16 @@ static void test_isicon_manager_appearance_and_tilelayer(void) {
     T_EQ_UINT(atomic_load_explicit(&s_dv_last_healed_generation, memory_order_acquire), curGen);
 
     atomic_fetch_add_explicit(&s_dv_reload_generation, 1, memory_order_acq_rel);
+    s_dv_test_exe_path = @"/Applications/Launchpad.app/Contents/MacOS/Launchpad";
+    s_dv_test_bundle_id = @"com.mac.launchpad";
+    dv_proactivelyHealIconManagerIfLive();
+    T_EQ_INT(storeIndex.invalidateCalls, 10);
+    s_dv_test_bundle_id = nil;
+
+    atomic_fetch_add_explicit(&s_dv_reload_generation, 1, memory_order_acq_rel);
     s_dv_test_exe_path = @"/Applications/Safari.app/Contents/MacOS/Safari";
     dv_proactivelyHealIconManagerIfLive();
-    T_EQ_INT(storeIndex.invalidateCalls, 9);
+    T_EQ_INT(storeIndex.invalidateCalls, 10);
     s_dv_test_use_nsapp_override = NO;
     s_dv_test_nsapp_override = nil;
 
@@ -2615,7 +2676,7 @@ static void test_isicon_manager_appearance_and_tilelayer(void) {
     atomic_fetch_add_explicit(&s_dv_reload_generation, 1, memory_order_acq_rel);
     s_dv_test_exe_path = @"/System/Library/CoreServices/iconservicesagent";
     dv_healISIconManagerIfNeeded(YES);
-    T_EQ_INT(storeIndex.invalidateCalls, 9);
+    T_EQ_INT(storeIndex.invalidateCalls, 10);
     T_EQ_INT(cache.clearCalls, 0);
     T_EQ_INT(mgr.initCalls, 0);
     s_dv_test_exe_path = @"/Applications/Finder.app/Contents/MacOS/Finder";
@@ -2703,10 +2764,15 @@ static void test_isicon_manager_appearance_and_tilelayer(void) {
     T_EQ_UINT(swizzled_iconAppearance_style(app, _cmd_dummy()), 512);
     dv_setHooksDisabled(NO);
 
-    // Dock DOCKTileLayer swizzles (including P2-8 re-entrancy guard!)
+    // Dock DOCKTileLayer swizzles (macOS 26 & stock macOS 27.2 selectors + P2-8 re-entrancy guard!)
     s_orig_tileLayer_setGlassBgStyle = (IMP)dv_fake_orig_tile_setGlass;
+    s_orig_tileLayer_setImage2 = (IMP)dv_fake_orig_tile_setImage2;
+    s_orig_tileLayer_setImageFilter = (IMP)dv_fake_orig_tile_setImageFilter;
     s_orig_tileLayer_setImageSDF = (IMP)dv_fake_orig_tile_setImageSDF;
+    s_orig_tileLayer_setImageFilterSDF = (IMP)dv_fake_orig_tile_setImageFilterSDF;
     s_orig_tileLayer_setReplacementAppImage = (IMP)dv_fake_orig_tile_setReplacement;
+    s_orig_tileLayer_setReplacementAppImageFilter = (IMP)dv_fake_orig_tile_setReplacementFilter;
+    s_orig_tileLayer_setReplacementExtraImageFilter = (IMP)dv_fake_orig_tile_setReplacementFilter;
 
     DVFakeTileLayer *tile = [DVFakeTileLayer new];
     g_tile_orig_calls = 0; g_tile_last_style = 99;
@@ -2734,21 +2800,50 @@ static void test_isicon_manager_appearance_and_tilelayer(void) {
     T_EQ_UINT(g_tile_last_style, 0);
     tile.triggerReentry = NO;
 
-    // Existing unjailed Type A + incoming white squircle replacement -> rejected!
+    // Stock macOS 27.2 DOCKTileLayer image setters also force style=0 and strip early white squircles
+    tile.imageLayer.contents = (__bridge id)whiteSq;
+    tile.removeReplacementCalls = 0;
+    swizzled_tileLayer_setImage2(tile, _cmd_dummy(), transTypeA, 3);
+    T_EQ_INT(tile.removeReplacementCalls, 1);
+    T_EQ_UINT(g_tile_last_style, 0);
+
+    swizzled_tileLayer_setImageFilter(tile, _cmd_dummy(), transTypeA, 5, @"filter");
+    T_EQ_INT(tile.removeReplacementCalls, 2);
+    T_EQ_UINT(g_tile_last_style, 0);
+
+    swizzled_tileLayer_setImageFilterSDF(tile, _cmd_dummy(), transTypeA, 6, @"filter", @"sdf");
+    T_EQ_INT(tile.removeReplacementCalls, 3);
+    T_EQ_UINT(g_tile_last_style, 0);
+
+    // Existing unjailed Type A + incoming white squircle replacement -> rejected across 26 & 27.2 selectors!
     tile.imageLayer.contents = (__bridge id)transTypeA;
     int prevOrig = g_tile_orig_calls;
     swizzled_tileLayer_setReplacementAppImage(tile, _cmd_dummy(), whiteSq, 4);
+    swizzled_tileLayer_setReplacementAppImageFilter(tile, _cmd_dummy(), whiteSq, 4, @"filter");
+    swizzled_tileLayer_setReplacementExtraImageFilter(tile, _cmd_dummy(), whiteSq, 4, @"filter");
     T_EQ_INT(g_tile_orig_calls, prevOrig);
 
     // Existing unjailed Type A + incoming colored replacement -> allowed with style=0
     swizzled_tileLayer_setReplacementAppImage(tile, _cmd_dummy(), colorRep, 4);
     T_EQ_INT(g_tile_orig_calls, prevOrig + 1);
     T_EQ_UINT(g_tile_last_style, 0);
+    swizzled_tileLayer_setReplacementAppImageFilter(tile, _cmd_dummy(), colorRep, 4, @"filter");
+    T_EQ_INT(g_tile_orig_calls, prevOrig + 2);
+    T_EQ_UINT(g_tile_last_style, 0);
+    swizzled_tileLayer_setReplacementExtraImageFilter(tile, _cmd_dummy(), colorRep, 4, @"filter");
+    T_EQ_INT(g_tile_orig_calls, prevOrig + 3);
+    T_EQ_UINT(g_tile_last_style, 0);
 
-    // Disabled -> preserves original style
+    // Disabled -> preserves original style on all variants
     dv_setHooksDisabled(YES);
+    swizzled_tileLayer_setImageFilterSDF(tile, _cmd_dummy(), whiteSq, 8, @"filter", @"sdf");
+    T_EQ_UINT(g_tile_last_style, 8);
     swizzled_tileLayer_setReplacementAppImage(tile, _cmd_dummy(), whiteSq, 7);
     T_EQ_UINT(g_tile_last_style, 7);
+    swizzled_tileLayer_setReplacementAppImageFilter(tile, _cmd_dummy(), whiteSq, 9, @"filter");
+    T_EQ_UINT(g_tile_last_style, 9);
+    swizzled_tileLayer_setReplacementExtraImageFilter(tile, _cmd_dummy(), whiteSq, 11, @"filter");
+    T_EQ_UINT(g_tile_last_style, 11);
     dv_setHooksDisabled(NO);
 
     CGImageRelease(whiteSq);
@@ -3217,12 +3312,60 @@ static void test_spotlight_trackpad_launchpad_fix(void) {
     T_CHECK([[defaults trackpadAppBrowseEnabled] isEqual:@YES]);
     T_EQ_INT(defaults.origCalls, 5);
 
+    // 7. Standalone Launchpad Revived (com.mac.launchpad):
+    //    - Legacy com.apple.launchpad.launcher stub must NOT trigger standalone detection
+    NSString *standaloneApp = [g_temp_root stringByAppendingPathComponent:@"StandaloneApps/Launchpad.app"];
+    NSString *standaloneInfo = [standaloneApp stringByAppendingPathComponent:@"Contents/Info.plist"];
+    [fm createDirectoryAtPath:[standaloneApp stringByAppendingPathComponent:@"Contents"]
+        withIntermediateDirectories:YES attributes:nil error:nil];
+    s_dv_test_launchpad_app_path = standaloneApp;
+    [@{@"CFBundleIdentifier": @"com.apple.launchpad.launcher"} writeToFile:standaloneInfo atomically:YES];
+    T_CHECK(dv_isStandaloneLaunchpadInstalledOnDisk() == NO);
+    dv_installSpotlightTrackpadLaunchpadFix();
+    T_CHECK(method_getImplementation(m) == origIMP);
+
+    //    - Official com.mac.launchpad bundle swizzles Spotlight, but only returns @NO when
+    //      LPRevivedFiveFingerPinchEnabled is ON (passes through when OFF or disabled).
+    [@{@"CFBundleIdentifier": @"com.mac.launchpad"} writeToFile:standaloneInfo atomically:YES];
+    T_CHECK(dv_isStandaloneLaunchpadInstalledOnDisk() == YES);
+    s_dv_test_bundle_id = @"com.apple.campo";
+    dv_installSpotlightTrackpadLaunchpadFix();
+    T_CHECK(method_getImplementation(m) == (IMP)swizzled_nsuserdefaults_trackpadAppBrowseEnabled);
+
+    s_dv_test_launchpad_pinch_override = 0; // pinch gesture OFF -> allow Spotlight App Browse
+    defaults.returnValue = @YES;
+    T_CHECK([[defaults trackpadAppBrowseEnabled] isEqual:@YES]);
+    T_EQ_INT(defaults.origCalls, 6);
+
+    s_dv_test_launchpad_pinch_override = 1; // pinch gesture ON -> suppress Spotlight App Browse
+    T_CHECK([[defaults trackpadAppBrowseEnabled] isEqual:@NO]);
+    T_EQ_INT(defaults.origCalls, 6);
+
+    dv_setHooksDisabled(YES);
+    T_CHECK([[defaults trackpadAppBrowseEnabled] isEqual:@YES]);
+    T_EQ_INT(defaults.origCalls, 7);
+    dv_setHooksDisabled(NO);
+
+    //    - Backup bundle in $INSTALL_DIR/Launchpad.app also detected when /Applications copy absent
+    [fm removeItemAtPath:standaloneApp error:nil];
+    T_CHECK(dv_isStandaloneLaunchpadInstalledOnDisk() == NO);
+    NSString *backupApp = [g_temp_root stringByAppendingPathComponent:@"Launchpad.app"];
+    NSString *backupInfo = [backupApp stringByAppendingPathComponent:@"Contents/Info.plist"];
+    [fm createDirectoryAtPath:[backupApp stringByAppendingPathComponent:@"Contents"]
+        withIntermediateDirectories:YES attributes:nil error:nil];
+    [@{@"CFBundleIdentifier": @"com.mac.launchpad"} writeToFile:backupInfo atomically:YES];
+    T_CHECK(dv_isStandaloneLaunchpadInstalledOnDisk() == YES);
+    T_CHECK([[defaults trackpadAppBrowseEnabled] isEqual:@NO]);
+    [fm removeItemAtPath:backupApp error:nil];
+    [fm removeItemAtPath:[g_temp_root stringByAppendingPathComponent:@"StandaloneApps"] error:nil];
+    dv_restoreAllSwizzlesAndPatches();
+
     // Global [NSUserDefaults class] must remain completely untouched by isolated test hooks
     Method realAfter = class_getInstanceMethod([NSUserDefaults class], sel);
     IMP realIMPAfter = realAfter ? method_getImplementation(realAfter) : NULL;
     T_CHECK(realIMPAfter == realIMPBefore);
 
-    // 7. Read-only ABI check against host SpotlightUIInternal.framework (if present)
+    // 8. Read-only ABI check against host SpotlightUIInternal.framework (if present)
     void *suiHandle = dlopen("/System/Library/PrivateFrameworks/SpotlightUIInternal.framework/Versions/A/SpotlightUIInternal",
                              RTLD_LAZY | RTLD_LOCAL);
     if (suiHandle) {
@@ -3233,6 +3376,532 @@ static void test_spotlight_trackpad_launchpad_fix(void) {
     }
 
     [fm removeItemAtPath:dockAppDir error:nil];
+}
+
+@interface DVFakeLaunchpadSpringboard : NSObject
+@property (nonatomic) int clearIconCacheCalls;
+- (void)clearIconCache;
+@end
+@implementation DVFakeLaunchpadSpringboard
+- (void)clearIconCache {
+    self.clearIconCacheCalls++;
+}
+@end
+
+@interface DVFakeLaunchpadDelegate : NSObject
+@property (nonatomic, strong) DVFakeLaunchpadSpringboard *springboard;
+@end
+@implementation DVFakeLaunchpadDelegate
+@end
+
+@interface DVFakeLaunchpadApp : NSObject
+@property (nonatomic, strong) DVFakeLaunchpadDelegate *delegate;
+@end
+@implementation DVFakeLaunchpadApp
+@end
+
+static void test_launchpad_revived_icon_refresh_listener(void) {
+    s_dv_test_notify_register_dispatch = dv_stub_notify_register_dispatch;
+
+    // 1. Non-Launchpad process registers only reload listener (never refreshIcons)
+    s_dv_test_bundle_id = @"com.apple.TextEdit";
+    dv_installHotReloadListenerIfNeeded();
+    T_EQ_INT(g_notify_register_calls, 1);
+    T_CHECK([g_notify_names containsObject:@"com.aotianneo.devitrify.reload"]);
+    T_CHECK(![g_notify_names containsObject:@DEVITRIFY_REFRESH_ICONS_NOTIFY]);
+
+    // Direct call to dv_refreshLaunchpadRevivedIconsOnMainThread is a safe no-op outside com.mac.launchpad
+    DVFakeLaunchpadSpringboard *sb = [DVFakeLaunchpadSpringboard new];
+    DVFakeLaunchpadDelegate *del = [DVFakeLaunchpadDelegate new];
+    del.springboard = sb;
+    DVFakeLaunchpadApp *fakeApp = [DVFakeLaunchpadApp new];
+    fakeApp.delegate = del;
+    s_dv_test_use_nsapp_override = YES;
+    s_dv_test_nsapp_override = fakeApp;
+    dv_refreshLaunchpadRevivedIconsOnMainThread();
+    T_EQ_INT(sb.clearIconCacheCalls, 0);
+
+    // 2. com.mac.launchpad registers both reload and refreshIcons listeners idempotently
+    dv_test_reset_state();
+    s_dv_test_notify_register_dispatch = dv_stub_notify_register_dispatch;
+    s_dv_test_bundle_id = @"com.mac.launchpad";
+    s_dv_test_exe_path = @"/Applications/Launchpad.app/Contents/MacOS/Launchpad";
+    s_dv_test_use_nsapp_override = YES;
+    s_dv_test_nsapp_override = fakeApp;
+
+    DVFakeISIconManager *mgr = [DVFakeISIconManager new];
+    DVFakeIconCache *cache = [DVFakeIconCache new];
+    DVFakeStoreIndex *storeIndex = [DVFakeStoreIndex new];
+    NSString *storeIdxPath = [g_temp_root stringByAppendingPathComponent:@"lp-store.index"];
+    [@"ready" writeToFile:storeIdxPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    storeIndex.indexFileURL = [NSURL fileURLWithPath:storeIdxPath];
+    cache.storeIndex = storeIndex;
+    mgr.iconCache = cache;
+    g_fake_icon_mgr_singleton = mgr;
+    s_dv_test_icon_manager_class = [DVFakeISIconManager class];
+
+    dv_installHotReloadListenerIfNeeded();
+    T_EQ_INT(g_notify_register_calls, 2);
+    T_CHECK([g_notify_names containsObject:@"com.aotianneo.devitrify.reload"]);
+    T_CHECK([g_notify_names containsObject:@DEVITRIFY_REFRESH_ICONS_NOTIFY]);
+    // Second call is idempotent
+    dv_installHotReloadListenerIfNeeded();
+    T_EQ_INT(g_notify_register_calls, 2);
+
+    // 3. Firing refreshIcons notification heals ISIconManager and calls [springboard clearIconCache]
+    notify_handler_t refreshBlock = g_notify_blocks[@DEVITRIFY_REFRESH_ICONS_NOTIFY];
+    T_CHECK(refreshBlock != nil);
+    dv_setHooksDisabled(YES);
+    refreshBlock(99);
+    T_CHECK(dv_hooksDisabled() == NO);
+    T_EQ_INT(storeIndex.invalidateCalls, 1);
+    T_EQ_INT(sb.clearIconCacheCalls, 1);
+
+    // 4. With system disabled marker on disk, refreshIcons syncs hooksDisabled=YES and still clears cache
+    [@"disabled" writeToFile:DEVITRIFY_DISABLED_PATH atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    refreshBlock(100);
+    T_CHECK(dv_hooksDisabled() == YES);
+    T_EQ_INT(sb.clearIconCacheCalls, 2);
+    [NSFileManager.defaultManager removeItemAtPath:DEVITRIFY_DISABLED_PATH error:nil];
+    [NSFileManager.defaultManager removeItemAtPath:storeIdxPath error:nil];
+    g_fake_icon_mgr_singleton = nil;
+}
+
+@interface DVFakeModernFloorLayer : CALayer {
+@public
+    NSInteger orientation;
+    CALayer *hitTestLayer;
+    CALayer *separatorLayer;
+    CALayer *recentSeparatorLayer;
+    double tileSize;
+}
+@end
+@implementation DVFakeModernFloorLayer
+@end
+
+static CALayer *dv_find_sublayer_named(CALayer *parent, NSString *name) {
+    for (CALayer *sub in parent.sublayers) {
+        if ([sub.name isEqualToString:name]) return sub;
+    }
+    return nil;
+}
+
+static void test_dock_classic_sequoia_floor(void) {
+    Method baseSetFrame = class_getInstanceMethod([CALayer class], @selector(setFrame:));
+    Method baseLayout = class_getInstanceMethod([CALayer class], @selector(layoutSublayers));
+    IMP baseSetFrameIMP = method_getImplementation(baseSetFrame);
+    IMP baseLayoutIMP = method_getImplementation(baseLayout);
+
+    s_dv_test_modern_floor_class = [DVFakeModernFloorLayer class];
+    s_dv_test_dock_dark_override = 0;
+    s_dv_test_dock_reduce_transparency_override = 0;
+    s_dv_test_dock_increase_contrast_override = 0;
+    s_dv_test_dock_reduce_desktop_tinting_override = 0;
+
+    dv_installDockClassicFloorFix();
+
+    // Swizzles MUST target DVFakeModernFloorLayer only, never [CALayer class]
+    T_CHECK(method_getImplementation(class_getInstanceMethod([CALayer class], @selector(setFrame:))) == baseSetFrameIMP);
+    T_CHECK(method_getImplementation(class_getInstanceMethod([CALayer class], @selector(layoutSublayers))) == baseLayoutIMP);
+    T_CHECK(method_getImplementation(class_getInstanceMethod([DVFakeModernFloorLayer class], @selector(setFrame:))) == (IMP)swizzled_modernFloor_setFrame);
+    T_CHECK(method_getImplementation(class_getInstanceMethod([DVFakeModernFloorLayer class], @selector(layoutSublayers))) == (IMP)swizzled_modernFloor_layoutSublayers);
+
+    // Geometry helper sanity checks across all 3 orientations & radius clamps
+    CGRect bRect = CGRectMake(0, 0, 600, 64);
+    CGRect pBottom = dv_dockClassicPillRect(bRect, 0);
+    CGRect pLeft   = dv_dockClassicPillRect(CGRectMake(0, 0, 56, 400), 1);
+    CGRect pRight  = dv_dockClassicPillRect(CGRectMake(0, 0, 56, 400), 2);
+    T_CHECK(fabs(pBottom.origin.y - (-5.0)) < 1e-6 && fabs(pBottom.origin.x) < 1e-6);
+    T_CHECK(fabs(pLeft.origin.x - (-5.0)) < 1e-6 && fabs(pLeft.origin.y) < 1e-6);
+    T_CHECK(fabs(pRight.origin.x - 5.0) < 1e-6 && fabs(pRight.origin.y) < 1e-6);
+    T_CHECK(fabs(dv_dockClassicCornerRadius(pBottom) - 20.0) < 1e-6); // rint(64 * 0.3125) == 20
+    T_CHECK(fabs(dv_dockClassicCornerRadius(CGRectMake(0, 0, 24, 100)) - 10.0) < 1e-6); // min clamp 10
+    T_CHECK(fabs(dv_dockClassicCornerRadius(CGRectMake(0, 0, 12, 100)) - 5.4) < 1e-6);  // maxR clamp 0.45*12
+
+    // Build mock ModernFloorLayer mirroring stock Dock's sublayer hierarchy
+    DVFakeModernFloorLayer *floor = [DVFakeModernFloorLayer layer];
+    floor->orientation = 1; // left Dock
+    floor->tileSize = 33.0;
+    CALayer *hit = [CALayer layer];
+    hit.name = @"mockHit";
+    CALayer *glassRoot = [CALayer layer];
+    glassRoot.name = @"mockLiquidGlassRoot";
+    CALayer *sep = [CALayer layer];
+    sep.name = @"mockSep";
+    CALayer *rSep = [CALayer layer];
+    rSep.name = @"mockRecentSep";
+    floor->hitTestLayer = hit;
+    floor->separatorLayer = sep;
+    floor->recentSeparatorLayer = rSep;
+    [floor addSublayer:hit];
+    [floor addSublayer:glassRoot];
+    [floor addSublayer:sep];
+    [floor addSublayer:rSep];
+
+    // 1. Light Mode frosted with wallpaper tinting ON
+    floor.frame = CGRectMake(4, 100, 56, 420);
+    T_CHECK(glassRoot.hidden == YES);
+    T_CHECK(hit.hidden == NO);
+    T_CHECK(sep.hidden == NO);
+    T_CHECK(rSep.hidden == NO);
+
+    CALayer *container = dv_find_sublayer_named(floor, @"dv_classicDockFloor");
+    T_CHECK(container != nil);
+    NSUInteger hitIdx = [floor.sublayers indexOfObjectIdenticalTo:hit];
+    NSUInteger cIdx   = [floor.sublayers indexOfObjectIdenticalTo:container];
+    NSUInteger sepIdx = [floor.sublayers indexOfObjectIdenticalTo:sep];
+    NSUInteger rIdx   = [floor.sublayers indexOfObjectIdenticalTo:rSep];
+    T_CHECK(hitIdx < cIdx && cIdx < sepIdx && cIdx < rIdx);
+
+    CALayer *cap = dv_find_sublayer_named(container, @"dv_dockCaptureBackdrop");
+    CALayer *shd = dv_find_sublayer_named(container, @"dv_dockShadow");
+    CALayer *outRim = dv_find_sublayer_named(container, @"dv_dockOuterRim");
+    CALayer *mat = dv_find_sublayer_named(container, @"dv_dockMaterial");
+    CALayer *inRim = dv_find_sublayer_named(container, @"dv_dockInnerRim");
+    T_CHECK(cap != nil && shd != nil && outRim != nil && mat != nil && inRim != nil);
+    T_CHECK(fabs(mat.frame.origin.x - (-5.0)) < 1e-6); // left orientation shift
+    T_CHECK(fabs(shd.shadowOpacity - 0.25f) < 1e-4 && fabs(shd.shadowRadius - 20.0) < 1e-4);
+    T_CHECK(fabs(outRim.shadowOpacity - 0.35f) < 1e-4 && outRim.backgroundColor == NULL); // Light outer rim uses hairline shadow
+    T_CHECK(mat.opaque == NO && mat.allowsGroupOpacity == NO);
+    SEL agbSel = sel_registerName("allowsGroupBlending");
+    if ([mat respondsToSelector:agbSel]) {
+        T_CHECK(((BOOL (*)(id, SEL))objc_msgSend)(mat, agbSel) == NO);
+    }
+    CALayer *bd = dv_find_sublayer_named(mat, @"dv_dockBackdrop");
+    CALayer *fill = dv_find_sublayer_named(mat, @"dv_dockFill");
+    CALayer *cham = dv_find_sublayer_named(mat, @"dv_dockChameleon");
+    T_CHECK(bd != nil && bd.masksToBounds == YES && bd.filters.count == 3);
+    T_CHECK(fill != nil && fabs(fill.opacity - 0.36f) < 1e-4);
+    T_CHECK(cham != nil && fabs(cham.opacity - 0.05f) < 1e-4);
+    T_CHECK(fabs(inRim.borderWidth - 1.0) < 1e-4 && fabs(inRim.opacity - 0.15f) < 1e-4);
+
+    // 2. Dark Mode frosted with desktop tinting OFF + right orientation
+    s_dv_test_dock_dark_override = 1;
+    s_dv_test_dock_reduce_desktop_tinting_override = 1;
+    floor->orientation = 2;
+    [floor layoutSublayers];
+    outRim = dv_find_sublayer_named(container, @"dv_dockOuterRim");
+    mat = dv_find_sublayer_named(container, @"dv_dockMaterial");
+    fill = dv_find_sublayer_named(mat, @"dv_dockFill");
+    cham = dv_find_sublayer_named(mat, @"dv_dockChameleon");
+    T_CHECK(fabs(mat.frame.origin.x - 5.0) < 1e-6); // right orientation shift
+    T_CHECK(outRim.backgroundColor != NULL && fabs(outRim.opacity - 0.50f) < 1e-4);
+    T_CHECK(fabs(outRim.frame.origin.x - 4.5) < 1e-6); // CGRectInset(pill, -0.5, -0.5)
+    T_CHECK(fill != nil && fabs(fill.opacity - 0.40f) < 1e-4);
+    T_CHECK(cham == nil);
+
+    // 3. Reduce Transparency -> solid opaque material, no capture/backdrop layers
+    s_dv_test_dock_reduce_transparency_override = 1;
+    dv_refreshLiveDockFloors(YES);
+    T_CHECK(dv_find_sublayer_named(container, @"dv_dockCaptureBackdrop") == nil);
+    mat = dv_find_sublayer_named(container, @"dv_dockMaterial");
+    T_CHECK(mat.opaque == YES && mat.backgroundColor != NULL && mat.sublayers.count == 0);
+    inRim = dv_find_sublayer_named(container, @"dv_dockInnerRim");
+    T_CHECK(fabs(inRim.opacity - 0.15f) < 1e-4);
+
+    // 4. Increase Contrast -> thicker outer rim (-1pt, 0.70 opacity) & stronger inner rim (0.70)
+    s_dv_test_dock_increase_contrast_override = 1;
+    dv_refreshLiveDockFloors(YES);
+    outRim = dv_find_sublayer_named(container, @"dv_dockOuterRim");
+    inRim = dv_find_sublayer_named(container, @"dv_dockInnerRim");
+    T_CHECK(fabs(outRim.opacity - 0.70f) < 1e-4);
+    T_CHECK(fabs(outRim.frame.origin.x - 4.0) < 1e-6); // CGRectInset(pill, -1.0, -1.0)
+    T_CHECK(fabs(inRim.opacity - 0.70f) < 1e-4);
+
+    // 5. Disable / restore cleans up container, unhides stock glass root, and restores IMPs
+    dv_refreshLiveDockFloors(NO);
+    T_CHECK(dv_find_sublayer_named(floor, @"dv_classicDockFloor") == nil);
+    T_CHECK(glassRoot.hidden == NO);
+
+    dv_restoreAllSwizzlesAndPatches();
+    T_CHECK(method_getImplementation(class_getInstanceMethod([DVFakeModernFloorLayer class], @selector(setFrame:))) == baseSetFrameIMP);
+    T_CHECK(method_getImplementation(class_getInstanceMethod([DVFakeModernFloorLayer class], @selector(layoutSublayers))) == baseLayoutIMP);
+    T_CHECK(method_getImplementation(class_getInstanceMethod([CALayer class], @selector(setFrame:))) == baseSetFrameIMP);
+    T_CHECK(method_getImplementation(class_getInstanceMethod([CALayer class], @selector(layoutSublayers))) == baseLayoutIMP);
+
+    // Re-install + re-enable works cleanly
+    s_dv_test_dock_increase_contrast_override = 0;
+    s_dv_test_dock_reduce_transparency_override = 0;
+    s_dv_test_dock_dark_override = 0;
+    dv_installDockClassicFloorFix();
+    dv_refreshLiveDockFloors(YES);
+    T_CHECK(dv_find_sublayer_named(floor, @"dv_classicDockFloor") != nil);
+    T_CHECK(glassRoot.hidden == YES);
+
+    dv_refreshLiveDockFloors(NO);
+    dv_restoreAllSwizzlesAndPatches();
+}
+
+@interface DVFakeMenuBarScreen : NSObject
+@property (nonatomic) NSRect frame;
+@property (nonatomic) NSRect visibleFrame;
+@property (nonatomic) CGFloat revealedMenuBarHeightValue;
+@property (nonatomic) CGDirectDisplayID displayID;
+- (CGFloat)_revealedMenuBarHeight;
+- (NSDictionary *)deviceDescription;
+@end
+@implementation DVFakeMenuBarScreen
+- (CGFloat)_revealedMenuBarHeight {
+    return self.revealedMenuBarHeightValue;
+}
+- (NSDictionary *)deviceDescription {
+    return @{ @"NSScreenNumber": @(self.displayID) };
+}
+@end
+
+@interface DVFakeStatusItem : NSObject
+@property (nonatomic, copy) NSString *displayIdentifierValue;
+@property (nonatomic, strong) id screen;
+- (NSString *)_displayIdentifier;
+@end
+@implementation DVFakeStatusItem
+- (NSString *)_displayIdentifier {
+    return self.displayIdentifierValue;
+}
+@end
+
+@interface DVFakeStatusBarWindow : NSObject
+@property (nonatomic) NSRect frame;
+@property (nonatomic, strong) id screen;
+@property (nonatomic, strong) DVFakeStatusItem *statusItem;
+@property (nonatomic) CGFloat menuBarHeight;
+@property (nonatomic) int setCalls;
+@end
+@implementation DVFakeStatusBarWindow
+- (void)setMenuBarHeight:(CGFloat)h {
+    _menuBarHeight = h;
+    _setCalls++;
+}
+@end
+
+@interface DVFakeStatusBarApp : NSObject
+@property (nonatomic, copy) NSArray *windows;
+@end
+@implementation DVFakeStatusBarApp
+@end
+
+static CGDirectDisplayID dv_test_stub_display_id_from_uuid(NSString *uuid) {
+    if ([uuid isEqualToString:@"BUILTIN-NOTCH-UUID"]) return 1;
+    if ([uuid isEqualToString:@"EXTERNAL-24PT-UUID"]) return 2;
+    return kCGNullDirectDisplay;
+}
+
+static void test_statusbar_menubar_height_and_menubaragent_patch(void) {
+    // Keep real NSStatusBarWindow untouched during isolated unit tests
+    Class realSBWinCls = NSClassFromString(@"NSStatusBarWindow");
+    SEL setSel = sel_registerName("setMenuBarHeight:");
+    Method realMethodBefore = realSBWinCls ? class_getInstanceMethod(realSBWinCls, setSel) : NULL;
+    IMP realIMPBefore = realMethodBefore ? method_getImplementation(realMethodBefore) : NULL;
+
+    DVFakeMenuBarScreen *extScr = [DVFakeMenuBarScreen new];
+    extScr.displayID = 2;
+    extScr.frame = NSMakeRect(0, 0, 2048, 1152);
+    extScr.visibleFrame = NSMakeRect(52, 0, 1996, 1128);
+    extScr.revealedMenuBarHeightValue = 24.0;
+
+    DVFakeMenuBarScreen *notchScr = [DVFakeMenuBarScreen new];
+    notchScr.displayID = 1;
+    notchScr.frame = NSMakeRect(-1728, 0, 1728, 1117);
+    notchScr.visibleFrame = NSMakeRect(-1728, 0, 1728, 1084);
+    notchScr.revealedMenuBarHeightValue = 33.0;
+
+    s_dv_test_status_bar_window_class = [DVFakeStatusBarWindow class];
+    s_dv_test_display_id_from_uuid = dv_test_stub_display_id_from_uuid;
+    s_dv_test_screens = @[extScr];
+
+    // Install swizzle onto DVFakeStatusBarWindow
+    dv_swizzle([DVFakeStatusBarWindow class], setSel,
+               (IMP)swizzled_statusBarWindow_setMenuBarHeight,
+               &s_orig_statusBarWindow_setMenuBarHeight);
+    T_CHECK(method_getImplementation(class_getInstanceMethod([DVFakeStatusBarWindow class], setSel)) ==
+            (IMP)swizzled_statusBarWindow_setMenuBarHeight);
+
+    // 1. Single external 24pt monitor: 33pt from MenuBarAgent is clamped to 24pt and original saved
+    DVFakeStatusBarWindow *wExt = [DVFakeStatusBarWindow new];
+    wExt.frame = NSMakeRect(1900, 1123, 30, 33);
+    [wExt setMenuBarHeight:33.0];
+    T_EQ_DBL(wExt.menuBarHeight, 24.0, 1e-6);
+    T_EQ_DBL([objc_getAssociatedObject(wExt, kDVOrigStatusBarMenuBarHeightKey) doubleValue], 33.0, 1e-6);
+
+    // Non-inflated height passes through and clears saved original
+    [wExt setMenuBarHeight:24.0];
+    T_EQ_DBL(wExt.menuBarHeight, 24.0, 1e-6);
+    T_CHECK(objc_getAssociatedObject(wExt, kDVOrigStatusBarMenuBarHeightKey) == nil);
+
+    // Auto-hide menu bar (visibleFrame == frame, but _revealedMenuBarHeight == 24) still clamps
+    extScr.visibleFrame = extScr.frame;
+    [wExt setMenuBarHeight:33.0];
+    T_EQ_DBL(wExt.menuBarHeight, 24.0, 1e-6);
+    extScr.visibleFrame = NSMakeRect(52, 0, 1996, 1128);
+
+    // 2. Dual-display (notched built-in 33pt + external 24pt):
+    s_dv_test_screens = @[notchScr, extScr];
+
+    // 2a. _displayIdentifier routes 0x0 snapshot window on external display -> 24pt
+    DVFakeStatusBarWindow *wSnapExt = [DVFakeStatusBarWindow new];
+    wSnapExt.frame = NSZeroRect;
+    DVFakeStatusItem *itemExt = [DVFakeStatusItem new];
+    itemExt.displayIdentifierValue = @"EXTERNAL-24PT-UUID";
+    wSnapExt.statusItem = itemExt;
+    [wSnapExt setMenuBarHeight:33.0];
+    T_EQ_DBL(wSnapExt.menuBarHeight, 24.0, 1e-6);
+
+    // 2b. _displayIdentifier on notched built-in display keeps 33pt
+    DVFakeStatusBarWindow *wSnapNotch = [DVFakeStatusBarWindow new];
+    wSnapNotch.frame = NSZeroRect;
+    DVFakeStatusItem *itemNotch = [DVFakeStatusItem new];
+    itemNotch.displayIdentifierValue = @"BUILTIN-NOTCH-UUID";
+    wSnapNotch.statusItem = itemNotch;
+    [wSnapNotch setMenuBarHeight:33.0];
+    T_EQ_DBL(wSnapNotch.menuBarHeight, 33.0, 1e-6);
+    T_CHECK(objc_getAssociatedObject(wSnapNotch, kDVOrigStatusBarMenuBarHeightKey) == nil);
+
+    // 2c. Placed window without _displayIdentifier resolves by frame intersection
+    DVFakeStatusBarWindow *wPlacedExt = [DVFakeStatusBarWindow new];
+    wPlacedExt.frame = NSMakeRect(1800, 1123, 28, 33);
+    [wPlacedExt setMenuBarHeight:33.0];
+    T_EQ_DBL(wPlacedExt.menuBarHeight, 24.0, 1e-6);
+
+    DVFakeStatusBarWindow *wPlacedNotch = [DVFakeStatusBarWindow new];
+    wPlacedNotch.frame = NSMakeRect(-200, 1084, 28, 33);
+    [wPlacedNotch setMenuBarHeight:33.0];
+    T_EQ_DBL(wPlacedNotch.menuBarHeight, 33.0, 1e-6);
+
+    // 2d. Ambiguous 0x0 window without displayIdentifier/screen on mixed-height dual-display -> NOT mis-clamped
+    DVFakeStatusBarWindow *wAmbiguous = [DVFakeStatusBarWindow new];
+    wAmbiguous.frame = NSZeroRect;
+    [wAmbiguous setMenuBarHeight:33.0];
+    T_EQ_DBL(wAmbiguous.menuBarHeight, 33.0, 1e-6);
+
+    // 3. Live refresh on already-settled 33pt windows + display hot-plug + --disable restoration
+    DVFakeStatusBarWindow *wLive = [DVFakeStatusBarWindow new];
+    wLive.frame = NSMakeRect(1950, 1123, 30, 33);
+    // Simulate pre-existing 33pt height set before Devitrify loaded
+    ((void (*)(id, SEL, CGFloat))s_orig_statusBarWindow_setMenuBarHeight)(wLive, setSel, 33.0);
+    T_EQ_DBL(wLive.menuBarHeight, 33.0, 1e-6);
+
+    DVFakeStatusBarApp *fakeApp = [DVFakeStatusBarApp new];
+    fakeApp.windows = @[wLive, [NSObject new]];
+    s_dv_test_use_nsapp_override = YES;
+    s_dv_test_nsapp_override = fakeApp;
+
+    // Enable / reload live-clamps 33pt -> 24pt
+    dv_refreshLiveStatusBarWindows(YES);
+    T_EQ_DBL(wLive.menuBarHeight, 24.0, 1e-6);
+    T_EQ_DBL([objc_getAssociatedObject(wLive, kDVOrigStatusBarMenuBarHeightKey) doubleValue], 33.0, 1e-6);
+
+    // Moving window onto notched built-in display restores 33pt live
+    wLive.frame = NSMakeRect(-120, 1084, 30, 24);
+    dv_refreshLiveStatusBarWindows(YES);
+    T_EQ_DBL(wLive.menuBarHeight, 33.0, 1e-6);
+    T_CHECK(objc_getAssociatedObject(wLive, kDVOrigStatusBarMenuBarHeightKey) == nil);
+
+    // Moving back to external display re-clamps to 24pt, then --disable restores 33pt
+    wLive.frame = NSMakeRect(1950, 1123, 30, 33);
+    dv_refreshLiveStatusBarWindows(YES);
+    T_EQ_DBL(wLive.menuBarHeight, 24.0, 1e-6);
+    dv_refreshLiveStatusBarWindows(NO);
+    T_EQ_DBL(wLive.menuBarHeight, 33.0, 1e-6);
+    T_CHECK(objc_getAssociatedObject(wLive, kDVOrigStatusBarMenuBarHeightKey) == nil);
+
+    // 4. Hooks disabled passes through untouched
+    dv_setHooksDisabled(YES);
+    [wLive setMenuBarHeight:33.0];
+    T_EQ_DBL(wLive.menuBarHeight, 33.0, 1e-6);
+    dv_setHooksDisabled(NO);
+
+    // 5. Restore removes swizzle cleanly and real NSStatusBarWindow was never touched
+    dv_restoreAllSwizzlesAndPatches();
+    if (realSBWinCls) {
+        Method realMethodAfter = class_getInstanceMethod(realSBWinCls, setSel);
+        IMP realIMPAfter = realMethodAfter ? method_getImplementation(realMethodAfter) : NULL;
+        T_CHECK(realIMPAfter == realIMPBefore);
+    }
+
+#if defined(__arm64__)
+    // 6. MenuBarAgent ARM64 inline patch unit test on synthetic __TEXT,__text page
+    T_CHECK(dv_patchMenuBarAgentMaxHeightInImage(NULL, dv_inlinePatchMap()) == NO);
+    // Non-MenuBarAgent process path is a safe no-op
+    s_dv_test_exe_path = @"/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder";
+    dv_installMenuBarAgentHeightFix();
+    T_EQ_UINT(dv_inlinePatchMap().count, 0);
+
+    long psz = sysconf(_SC_PAGESIZE);
+    size_t pageSz = (psz > 0) ? (size_t)psz : 16384;
+    uint8_t *mbPage = (uint8_t *)mmap(NULL, pageSz, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    T_CHECK(mbPage != MAP_FAILED);
+    if (mbPage != MAP_FAILED) {
+        memset(mbPage, 0, pageSz);
+        struct {
+            struct mach_header_64 hdr;
+            struct segment_command_64 textSeg;
+            struct section_64 textSect;
+        } *mimg = (void *)mbPage;
+        size_t textOff = 0x200;
+        uint32_t *ins = (uint32_t *)(mbPage + textOff);
+
+        // Site 1 (ins[0..16]): exact MenuBarAgent macOS 27.2 pattern
+        uint32_t origLdr = 0xfd476340U; // ldr d0, [x26, #0xec0]
+        ins[0]  = 0xd00010daU;          // adrp x26, #...
+        ins[1]  = origLdr;              // ldr d0, [x26, #0xec0]
+        ins[2]  = 0x1e682000U;          // fcmp d0, d8
+        ins[3]  = 0x54000045U;          // b.pl +8
+        ins[4]  = 0xfd076348U;          // str d8, [x26, #0xec0]
+        for (size_t i = 5; i < 15; i++) ins[i] = 0xd503201fU; // nop filler
+        ins[15] = origLdr;              // ldr d0, [x26, #0xec0]  <-- target -> fmov d0, d8
+        ins[16] = 0x9403eb12U;          // bl Variant.menuBarHeight.setter
+
+        // Site 2 (ins[32..48]): mismatched str offset -> MUST NOT patch
+        ins[32] = 0xd00010daU;          // adrp x26
+        ins[33] = origLdr;              // ldr d0, [x26, #0xec0]
+        ins[34] = 0x1e682000U;          // fcmp d0, d8
+        ins[35] = 0x54000045U;          // b.pl +8
+        ins[36] = 0xfd076748U;          // str d8, [x26, #0xec8] (wrong imm!)
+        for (size_t i = 37; i < 47; i++) ins[i] = 0xd503201fU;
+        ins[47] = origLdr;
+        ins[48] = 0x9403eb12U;
+
+        mimg->hdr.magic = MH_MAGIC_64;
+        mimg->hdr.cputype = CPU_TYPE_ARM64;
+        mimg->hdr.filetype = MH_EXECUTE;
+        mimg->hdr.ncmds = 1;
+        mimg->hdr.sizeofcmds = sizeof(struct segment_command_64) + sizeof(struct section_64);
+
+        mimg->textSeg.cmd = LC_SEGMENT_64;
+        mimg->textSeg.cmdsize = sizeof(struct segment_command_64) + sizeof(struct section_64);
+        strncpy(mimg->textSeg.segname, "__TEXT", sizeof(mimg->textSeg.segname));
+        mimg->textSeg.vmaddr = (uint64_t)(uintptr_t)mbPage;
+        mimg->textSeg.vmsize = pageSz;
+        mimg->textSeg.fileoff = 0;
+        mimg->textSeg.filesize = pageSz;
+        mimg->textSeg.nsects = 1;
+
+        strncpy(mimg->textSect.sectname, "__text", sizeof(mimg->textSect.sectname));
+        strncpy(mimg->textSect.segname, "__TEXT", sizeof(mimg->textSect.segname));
+        mimg->textSect.addr = (uint64_t)(uintptr_t)ins;
+        mimg->textSect.size = 64 * sizeof(uint32_t);
+        mimg->textSect.offset = (uint32_t)textOff;
+
+        T_CHECK(dv_patchMenuBarAgentMaxHeightInImage((const struct mach_header_64 *)mbPage, dv_inlinePatchMap()) == YES);
+        T_EQ_UINT(ins[15], 0x1e604100U); // fmov d0, d8
+        T_EQ_UINT(ins[47], origLdr);     // control untouched
+        T_EQ_UINT(dv_inlinePatchMap().count, 1);
+
+        // Idempotent second call
+        T_CHECK(dv_patchMenuBarAgentMaxHeightInImage((const struct mach_header_64 *)mbPage, dv_inlinePatchMap()) == YES);
+        T_EQ_UINT(ins[15], 0x1e604100U);
+        T_EQ_UINT(dv_inlinePatchMap().count, 1);
+
+        // Soft restore (reload) keeps inline patch; full restore (--disable) reverts to origLdr
+        dv_restoreAllSwizzlesAndPatchesWithInline(NO);
+        T_EQ_UINT(ins[15], 0x1e604100U);
+        dv_restoreAllSwizzlesAndPatchesWithInline(YES);
+        T_EQ_UINT(ins[15], origLdr);
+        T_EQ_UINT(dv_inlinePatchMap().count, 0);
+
+        munmap(mbPage, pageSz);
+    }
+#endif
 }
 
 int main(void) {
@@ -3257,6 +3926,9 @@ int main(void) {
         RUN_TEST(test_icon_rendering_pipeline);
         RUN_TEST(test_isicon_manager_appearance_and_tilelayer);
         RUN_TEST(test_spotlight_trackpad_launchpad_fix);
+        RUN_TEST(test_launchpad_revived_icon_refresh_listener);
+        RUN_TEST(test_dock_classic_sequoia_floor);
+        RUN_TEST(test_statusbar_menubar_height_and_menubaragent_patch);
 #if defined(__arm64__)
         RUN_TEST(test_solarium_cache_epoch_prewarm_lock_and_restore);
 #endif

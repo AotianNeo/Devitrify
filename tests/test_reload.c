@@ -139,6 +139,7 @@ static int g_spawn_cp_ret = 0;
 static int g_spawn_id_ret = 0;
 static int g_spawn_sign_ret = 0;
 static int g_spawn_killall_siri_ret = 0;
+static int g_spawn_killall_mba_ret = 0;
 static int g_spawn_create_stage = 1;
 static char g_last_stage_path[PATH_MAX];
 
@@ -192,15 +193,26 @@ static int dv_rl_spawn_cmd(const char *const argv[], bool quiet) {
     if (strcmp(argv[0], "/usr/bin/killall") == 0 && argv[1] && strcmp(argv[1], "Siri AI") == 0) {
         return g_spawn_killall_siri_ret;
     }
+    if (strcmp(argv[0], "/usr/bin/killall") == 0 && argv[1] && strcmp(argv[1], "MenuBarAgent") == 0) {
+        return g_spawn_killall_mba_ret;
+    }
     return 0;
 }
 
+#define MAX_NOTIFY_RECORDS 16
 static int g_notify_calls = 0;
 static char g_last_notify[128];
+static char g_notify_names[MAX_NOTIFY_RECORDS][128];
 
 static uint32_t dv_rl_notify_post(const char *name) {
+    int idx = g_notify_calls;
     g_notify_calls++;
-    if (name) strlcpy(g_last_notify, name, sizeof(g_last_notify));
+    if (name) {
+        strlcpy(g_last_notify, name, sizeof(g_last_notify));
+        if (idx < MAX_NOTIFY_RECORDS) {
+            strlcpy(g_notify_names[idx], name, sizeof(g_notify_names[idx]));
+        }
+    }
     return NOTIFY_STATUS_OK;
 }
 
@@ -865,11 +877,13 @@ static void reset_rl_state(void) {
     g_spawn_id_ret = 0;
     g_spawn_sign_ret = 0;
     g_spawn_killall_siri_ret = 0;
+    g_spawn_killall_mba_ret = 0;
     g_spawn_create_stage = 1;
     g_last_stage_path[0] = '\0';
     g_spawn_hook = NULL;
     g_notify_calls = 0;
     g_last_notify[0] = '\0';
+    memset(g_notify_names, 0, sizeof(g_notify_names));
     g_usleep_calls = 0;
     g_usleep_hook = NULL;
     g_confstr_cache_empty = 0;
@@ -961,6 +975,26 @@ static void assert_no_shell_spawned(void) {
         DV_ASSERT(strcmp(g_spawn_argv[i][0], "sh") != 0);
         DV_ASSERT(strcmp(g_spawn_argv[i][0], "/bin/bash") != 0);
     }
+}
+
+static void assert_never_killed_launchpad(void) {
+    int limit = g_spawn_calls < MAX_SPAWN_RECORDS ? g_spawn_calls : MAX_SPAWN_RECORDS;
+    for (int i = 0; i < limit; i++) {
+        if (strcmp(g_spawn_argv[i][0], "/usr/bin/killall") == 0) {
+            for (int a = 1; a < g_spawn_argc[i]; a++) {
+                DV_ASSERT(strcmp(g_spawn_argv[i][a], "Launchpad") != 0);
+            }
+        }
+    }
+}
+
+static int count_notify_name(const char *name) {
+    int count = 0;
+    int limit = g_notify_calls < MAX_NOTIFY_RECORDS ? g_notify_calls : MAX_NOTIFY_RECORDS;
+    for (int i = 0; i < limit; i++) {
+        if (strcmp(g_notify_names[i], name) == 0) count++;
+    }
+    return count;
 }
 
 // ---- Unit & Regression Tests ----
@@ -1171,7 +1205,10 @@ static void test_warmup_and_purge_icons(void) {
     warmup_iconservicesagent_synchronously();
     DV_ASSERT_EQ(0, g_icon_prepare_calls);
 
-    // 5. purge_and_refresh_icons with cache directories + fallback 0/com.apple.dock.launchpad/db/db
+    // 5. purge_and_refresh_icons when Launchpad Revived is NOT running:
+    //    - clears IconServices caches, runs sqlite3 on both standalone LaunchpadRevived/db and legacy db
+    //    - NEVER passes "Launchpad" to killall -9
+    //    - does NOT post NOTIFY_REFRESH_ICONS_NAME
     reset_rl_state();
     char c1[PATH_MAX], c2[PATH_MAX], c3[PATH_MAX];
     snprintf(c1, sizeof(c1), "%scom.apple.iconservices", g_rl_cache_dir);
@@ -1180,6 +1217,16 @@ static void test_warmup_and_purge_icons(void) {
     mkdir(c1, 0755);
     mkdir(c2, 0755);
     write_file(c3, "dockcache");
+
+    char lp_rev_dir[PATH_MAX], lp_rev_db[PATH_MAX];
+    snprintf(lp_rev_dir, sizeof(lp_rev_dir), "%s/Library", g_rl_home);
+    mkdir(lp_rev_dir, 0755);
+    strlcat(lp_rev_dir, "/Application Support", sizeof(lp_rev_dir));
+    mkdir(lp_rev_dir, 0755);
+    strlcat(lp_rev_dir, "/LaunchpadRevived", sizeof(lp_rev_dir));
+    mkdir(lp_rev_dir, 0755);
+    snprintf(lp_rev_db, sizeof(lp_rev_db), "%s/db", lp_rev_dir);
+    write_file(lp_rev_db, "SQLITE_LP_REVIVED");
 
     char lp_dir[PATH_MAX], lp_db[PATH_MAX];
     snprintf(lp_dir, sizeof(lp_dir), "%s0", g_rl_user_dir);
@@ -1193,13 +1240,20 @@ static void test_warmup_and_purge_icons(void) {
 
     purge_and_refresh_icons();
     assert_no_shell_spawned();
+    assert_never_killed_launchpad();
     DV_ASSERT_NEQ(0, access(c1, F_OK));
     DV_ASSERT_NEQ(0, access(c2, F_OK));
     DV_ASSERT_NEQ(0, access(c3, F_OK));
-    int saw_sqlite = 0, saw_kill_finder = 0, saw_kill_dock = 0, saw_kill_siri_ai = 0;
+    int saw_sqlite_revived = 0, saw_sqlite_legacy = 0, saw_kill_finder = 0, saw_kill_dock = 0, saw_kill_siri_ai = 0;
     int dock_idx = -1, siri_idx = -1;
     for (int i = 0; i < g_spawn_calls; i++) {
-        if (strcmp(g_spawn_argv[i][0], "/usr/bin/sqlite3") == 0) saw_sqlite = 1;
+        if (strcmp(g_spawn_argv[i][0], "/usr/bin/sqlite3") == 0) {
+            DV_ASSERT(g_spawn_argc[i] >= 5);
+            DV_ASSERT_STR_EQ("-init", g_spawn_argv[i][1]);
+            DV_ASSERT_STR_EQ("/dev/null", g_spawn_argv[i][2]);
+            if (strcmp(g_spawn_argv[i][3], lp_rev_db) == 0) saw_sqlite_revived++;
+            if (strcmp(g_spawn_argv[i][3], lp_db) == 0) saw_sqlite_legacy++;
+        }
         if (strcmp(g_spawn_joined[i], "/usr/bin/killall Finder") == 0) saw_kill_finder = 1;
         if (strcmp(g_spawn_joined[i], "/usr/bin/killall Dock") == 0) {
             saw_kill_dock = 1;
@@ -1213,11 +1267,45 @@ static void test_warmup_and_purge_icons(void) {
             DV_ASSERT_EQ(true, g_spawn_quiet[i]);
         }
     }
-    DV_ASSERT_EQ(1, saw_sqlite);
+    DV_ASSERT_EQ(1, saw_sqlite_revived);
+    DV_ASSERT_EQ(1, saw_sqlite_legacy);
     DV_ASSERT_EQ(1, saw_kill_finder);
     DV_ASSERT_EQ(1, saw_kill_dock);
     DV_ASSERT_EQ(1, saw_kill_siri_ai);
     DV_ASSERT(siri_idx > dock_idx);
+    DV_ASSERT_EQ(0, count_notify_name(NOTIFY_REFRESH_ICONS_NAME));
+
+    // 5b. purge_and_refresh_icons when Launchpad Revived IS running:
+    //     - NEVER kills Launchpad
+    //     - skips external sqlite3 on LaunchpadRevived/db (avoids locking contention)
+    //     - posts NOTIFY_REFRESH_ICONS_NAME so running Launchpad Revived refreshes in-process
+    reset_rl_state();
+    snprintf(lp_rev_dir, sizeof(lp_rev_dir), "%s/Library", g_rl_home);
+    mkdir(lp_rev_dir, 0755);
+    strlcat(lp_rev_dir, "/Application Support", sizeof(lp_rev_dir));
+    mkdir(lp_rev_dir, 0755);
+    strlcat(lp_rev_dir, "/LaunchpadRevived", sizeof(lp_rev_dir));
+    mkdir(lp_rev_dir, 0755);
+    snprintf(lp_rev_db, sizeof(lp_rev_db), "%s/db", lp_rev_dir);
+    write_file(lp_rev_db, "SQLITE_LP_REVIVED");
+
+    g_fake_apps = @[
+        make_app(777, @"/Applications/Launchpad.app", NSApplicationActivationPolicyAccessory,
+                 @"com.mac.launchpad", @"/Applications/Launchpad.app/Contents/MacOS/Launchpad", @"Launchpad")
+    ];
+    purge_and_refresh_icons();
+    assert_no_shell_spawned();
+    assert_never_killed_launchpad();
+    saw_sqlite_revived = 0;
+    for (int i = 0; i < g_spawn_calls; i++) {
+        if (strcmp(g_spawn_argv[i][0], "/usr/bin/sqlite3") == 0 &&
+            g_spawn_argc[i] >= 4 &&
+            strcmp(g_spawn_argv[i][3], lp_rev_db) == 0) {
+            saw_sqlite_revived++;
+        }
+    }
+    DV_ASSERT_EQ(0, saw_sqlite_revived);
+    DV_ASSERT_EQ(1, count_notify_name(NOTIFY_REFRESH_ICONS_NAME));
 
     // 6. purge_and_refresh_icons when confstr returns 0
     reset_rl_state();
@@ -2158,6 +2246,91 @@ static void test_siri_ai_restart_regressions(void) {
     close_tracked_lock_fd();
 }
 
+static void test_menubar_agent_restart_regressions(void) {
+    char loader_path[PATH_MAX];
+    snprintf(loader_path, sizeof(loader_path), "%s/libDevitrify.dylib", g_rl_install);
+
+    char *argv_default[] = { "devitrify-reload" };
+    char *argv_enable[]  = { "devitrify-reload", "--enable" };
+    char *argv_disable[] = { "devitrify-reload", "--disable" };
+    char *argv_login[]   = { "devitrify-reload", "--login" };
+    char *argv_status[]  = { "devitrify-reload", "--status" };
+    char *argv_help[]    = { "devitrify-reload", "--help" };
+    char *argv_clear[]   = { "devitrify-reload", "--clear-bypass" };
+
+    // 1. Normal reload restarts MenuBarAgent once (quiet=true) after launchctl setenv,
+    //    ignoring non-zero exit when MenuBarAgent is absent on older macOS.
+    reset_rl_state();
+    write_file(loader_path, "FAKE_LOADER");
+    chmod(loader_path, 0755);
+    g_spawn_killall_mba_ret = 1;
+    DV_ASSERT_EQ(0, reload_main(1, argv_default));
+    assert_no_shell_spawned();
+    DV_ASSERT_EQ(1, count_killall_target_spawns("MenuBarAgent"));
+    int setenv_idx = find_setenv_dyld_insert_spawn(loader_path);
+    int mba_idx = find_killall_target_spawn("MenuBarAgent");
+    DV_ASSERT(setenv_idx >= 0 && mba_idx > setenv_idx);
+    DV_ASSERT_EQ(true, g_spawn_quiet[mba_idx]);
+
+    // 2. --enable restarts MenuBarAgent once after restoring launchctl setenv
+    reset_rl_state();
+    write_file(g_rl_disabled, "disabled\n");
+    write_file(loader_path, "FAKE_LOADER");
+    chmod(loader_path, 0755);
+    g_spawn_killall_mba_ret = 1;
+    DV_ASSERT_EQ(0, reload_main(2, argv_enable));
+    assert_no_shell_spawned();
+    DV_ASSERT_EQ(1, count_killall_target_spawns("MenuBarAgent"));
+    setenv_idx = find_setenv_dyld_insert_spawn(loader_path);
+    mba_idx = find_killall_target_spawn("MenuBarAgent");
+    DV_ASSERT(setenv_idx >= 0 && mba_idx > setenv_idx);
+    DV_ASSERT_EQ(true, g_spawn_quiet[mba_idx]);
+
+    // 3. --login restarts MenuBarAgent once after launchctl setenv without killing Finder/Dock
+    reset_rl_state();
+    write_file(loader_path, "FAKE_LOADER");
+    chmod(loader_path, 0755);
+    g_spawn_killall_mba_ret = 1;
+    DV_ASSERT_EQ(0, reload_main(2, argv_login));
+    assert_no_shell_spawned();
+    DV_ASSERT_EQ(0, count_killall_target_spawns("Finder"));
+    DV_ASSERT_EQ(0, count_killall_target_spawns("Dock"));
+    DV_ASSERT_EQ(1, count_killall_target_spawns("MenuBarAgent"));
+    setenv_idx = find_setenv_dyld_insert_spawn(loader_path);
+    mba_idx = find_killall_target_spawn("MenuBarAgent");
+    DV_ASSERT(setenv_idx >= 0 && mba_idx > setenv_idx);
+    DV_ASSERT_EQ(true, g_spawn_quiet[mba_idx]);
+
+    // 4. --disable / read-only / safe-mode / --clear-bypass / already-disabled never kill MenuBarAgent
+    reset_rl_state();
+    DV_ASSERT_EQ(0, reload_main(2, argv_disable));
+    DV_ASSERT_EQ(0, count_killall_target_spawns("MenuBarAgent"));
+
+    reset_rl_state();
+    DV_ASSERT_EQ(0, reload_main(2, argv_status));
+    DV_ASSERT_EQ(0, count_killall_target_spawns("MenuBarAgent"));
+
+    reset_rl_state();
+    DV_ASSERT_EQ(0, reload_main(2, argv_help));
+    DV_ASSERT_EQ(0, count_killall_target_spawns("MenuBarAgent"));
+
+    reset_rl_state();
+    DV_ASSERT_EQ(0, reload_main(2, argv_clear));
+    DV_ASSERT_EQ(0, count_killall_target_spawns("MenuBarAgent"));
+
+    reset_rl_state();
+    g_safeboot_val = 1;
+    DV_ASSERT_EQ(0, reload_main(1, argv_default));
+    DV_ASSERT_EQ(0, count_killall_target_spawns("MenuBarAgent"));
+
+    reset_rl_state();
+    write_file(g_rl_disabled, "disabled\n");
+    DV_ASSERT_EQ(0, reload_main(1, argv_default));
+    DV_ASSERT_EQ(0, count_killall_target_spawns("MenuBarAgent"));
+
+    close_tracked_lock_fd();
+}
+
 int main(void) {
     char tmpl[] = "/tmp/devitrify-test-reload-XXXXXX";
     if (!mkdtemp(tmpl)) {
@@ -2191,6 +2364,7 @@ int main(void) {
     DV_RUN_TEST(test_launchd_dyld_insert_restoration);
     DV_RUN_TEST(test_wait_for_store_index_and_purge_ordering);
     DV_RUN_TEST(test_siri_ai_restart_regressions);
+    DV_RUN_TEST(test_menubar_agent_restart_regressions);
 
     close_tracked_lock_fd();
     if (saved_home[0]) {
