@@ -18,7 +18,6 @@ INSTALL_DIR=${DEVITRIFY_INSTALL_DIR:-/Users/Shared/.devitrify}
 AGENT_PLIST=${DEVITRIFY_AGENT_PLIST:-$HOME/Library/LaunchAgents/com.devitrify.agent.plist}
 LEGACY_LAUNCHPAD_PLIST=${DEVITRIFY_LEGACY_LAUNCHPAD_PLIST:-$HOME/Library/LaunchAgents/com.launchpad.agent.plist}
 FEATURE_FLAGS=${DEVITRIFY_FEATURE_FLAGS:-/Library/Preferences/FeatureFlags/Domain/SwiftUI.plist}
-APPLICATIONS_DIR=${DEVITRIFY_APPLICATIONS_DIR:-/Applications}
 SYSTEM_LAUNCHAGENTS_DIR=${DEVITRIFY_SYSTEM_LAUNCHAGENTS_DIR:-/System/Library/LaunchAgents}
 LEGACY_DIR=${DEVITRIFY_LEGACY_DIR:-/Users/Shared/.launchpad}
 USER_CACHE_DIR=${DEVITRIFY_USER_CACHE_DIR:-$HOME/Library/Caches/com.devitrify}
@@ -33,7 +32,6 @@ UNAME_BIN=/usr/bin/uname
 ID_BIN=/usr/bin/id
 STAT_BIN=/usr/bin/stat
 KILLALL_BIN=/usr/bin/killall
-OPEN_BIN=/usr/bin/open
 if [ -n "${DEVITRIFY_TOOL_DIR:-}" ]; then
     [ -x "$DEVITRIFY_TOOL_DIR/sysctl" ] && SYSCTL_BIN="$DEVITRIFY_TOOL_DIR/sysctl"
     [ -x "$DEVITRIFY_TOOL_DIR/pgrep" ] && PGREP_BIN="$DEVITRIFY_TOOL_DIR/pgrep"
@@ -41,7 +39,6 @@ if [ -n "${DEVITRIFY_TOOL_DIR:-}" ]; then
     [ -x "$DEVITRIFY_TOOL_DIR/id" ] && ID_BIN="$DEVITRIFY_TOOL_DIR/id"
     [ -x "$DEVITRIFY_TOOL_DIR/stat" ] && STAT_BIN="$DEVITRIFY_TOOL_DIR/stat"
     [ -x "$DEVITRIFY_TOOL_DIR/killall" ] && KILLALL_BIN="$DEVITRIFY_TOOL_DIR/killall"
-    [ -x "$DEVITRIFY_TOOL_DIR/open" ] && OPEN_BIN="$DEVITRIFY_TOOL_DIR/open"
 fi
 
 TRASH_SEQ=0
@@ -123,11 +120,11 @@ if [ "$("$SYSCTL_BIN" -n kern.safeboot 2>/dev/null)" = "1" ]; then
 fi
 
 if [ -f "$INSTALL_DIR/DevitrifyCore.dylib" ] || [ -f "$INSTALL_DIR/libDevitrify.dylib" ] || [ -f "$AGENT_PLIST" ]; then
-    printf "It appears that you have installed Devitrify + Launchpad.\n"
+    printf "It appears that you have installed Devitrify.\n"
     prompt_tty "Do you want to uninstall it and restore system defaults? [Y/n] " || exit 1
     case "$response" in
         [nN][oO]|[nN])
-            printf "Reinstalling Devitrify + Launchpad...\n"
+            printf "Reinstalling Devitrify...\n"
             ;;
         *)
             if [ -x "$INSTALL_DIR/devitrify-reload" ]; then
@@ -136,9 +133,6 @@ if [ -f "$INSTALL_DIR/DevitrifyCore.dylib" ] || [ -f "$INSTALL_DIR/libDevitrify.
             if [ -x "$INSTALL_DIR/devitrify-menubar" ]; then
                 "$INSTALL_DIR/devitrify-menubar" --restore > /dev/null 2>&1 || true
             fi
-
-            # Gracefully quit standalone Launchpad Revived (SIGTERM restores F4 symbolic hotkeys cleanly)
-            "$KILLALL_BIN" -TERM "Launchpad" > /dev/null 2>&1 || true
 
             launchctl unload "$AGENT_PLIST" > /dev/null 2>&1 || true
             launchctl unload "$LEGACY_LAUNCHPAD_PLIST" > /dev/null 2>&1 || true
@@ -156,6 +150,8 @@ if [ -f "$INSTALL_DIR/DevitrifyCore.dylib" ] || [ -f "$INSTALL_DIR/libDevitrify.
                 sudo rm -f "$INSTALL_DIR/devitrify-menubar" || exit 1
             fi
 
+            # Remove Devitrify payloads and any legacy Dock/backup artifacts inside INSTALL_DIR
+            # without touching user-installed apps such as /Applications/Launchpad.app.
             uninstall_ok=1
             for target in \
                 "$INSTALL_DIR/DevitrifyCore.dylib" \
@@ -165,7 +161,6 @@ if [ -f "$INSTALL_DIR/DevitrifyCore.dylib" ] || [ -f "$INSTALL_DIR/libDevitrify.
                 "$INSTALL_DIR/Frameworks" \
                 "$INSTALL_DIR/com.apple.Dock.plist" \
                 "$INSTALL_DIR/Launchpad.app" \
-                "$APPLICATIONS_DIR/Launchpad.app" \
                 "$LEGACY_LAUNCHPAD_PLIST" \
                 "$USER_DOCK_PLIST"; do
                 if ! move_to_trash "$target"; then
@@ -209,12 +204,12 @@ EOF
                 printf 'Uninstall completed with warnings. Log out and back in to finish.\n' >&2
                 exit 1
             fi
-            printf "Devitrify + Launchpad have been uninstalled. Log out and back in to finish.\n"
+            printf "Devitrify has been uninstalled. Log out and back in to finish.\n"
             exit 0
             ;;
     esac
 else
-    printf "Installing Devitrify + Launchpad...\n"
+    printf "Installing Devitrify...\n"
 fi
 
 if csrutil status 2>/dev/null | grep -q "System Integrity Protection status: disabled\."; then
@@ -282,7 +277,7 @@ fi
 
 validate_install_dir
 
-# Detect legacy Dock-replacement installation before make install-launchpad cleans INSTALL_DIR.
+# Detect legacy Dock-replacement installation before make install cleans INSTALL_DIR.
 had_legacy_dock=0
 if [ -f "$LEGACY_LAUNCHPAD_PLIST" ] || [ -L "$LEGACY_LAUNCHPAD_PLIST" ] || \
    [ -d "$LEGACY_DIR" ] || [ -f "$USER_DOCK_PLIST" ] || [ -L "$USER_DOCK_PLIST" ] || \
@@ -291,9 +286,9 @@ if [ -f "$LEGACY_LAUNCHPAD_PLIST" ] || [ -L "$LEGACY_LAUNCHPAD_PLIST" ] || \
     had_legacy_dock=1
 fi
 
-printf 'Building and installing Devitrify + Launchpad...\n'
+printf 'Building and installing Devitrify...\n'
 make clean || exit 1
-make install-launchpad || exit 1
+make install || exit 1
 
 validate_install_dir
 if [ -L "$INSTALL_DIR/devitrify-menubar" ]; then
@@ -343,9 +338,9 @@ if [ "$had_legacy_dock" -eq 1 ]; then
 fi
 
 if defaults read "$FEATURE_FLAGS" Solarium 2>/dev/null | grep -q "Enabled = 0"; then
-    printf 'Liquid Glass is disabled: glass panels now fall back to frosted glass, and Launchpad Revived is ready.\n'
+    printf 'Liquid Glass is disabled: glass panels now fall back to frosted glass.\n'
 else
-    printf 'Liquid Glass is enabled: refraction is removed from glass, and Launchpad Revived is ready. See the README to disable Liquid Glass.\n'
+    printf 'Liquid Glass is enabled: refraction is removed from glass. See the README to disable Liquid Glass.\n'
 fi
 printf 'Done!\n'
 
@@ -367,9 +362,4 @@ elif [ -x "$INSTALL_DIR/devitrify-refresh" ]; then
     "$INSTALL_DIR/devitrify-refresh"
 elif [ "$(launchctl getenv DYLD_INSERT_LIBRARIES 2>/dev/null || true)" = "$INSTALL_DIR/libDevitrify.dylib" ]; then
     "$KILLALL_BIN" "Siri AI" > /dev/null 2>&1 || true
-fi
-
-# Start standalone Launchpad Revived in the background so menu bar, shortcut, and gestures are immediately available.
-if [ -d "$APPLICATIONS_DIR/Launchpad.app" ]; then
-    "$OPEN_BIN" -g -a "$APPLICATIONS_DIR/Launchpad.app" --args --background > /dev/null 2>&1 || true
 fi

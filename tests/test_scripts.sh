@@ -62,24 +62,6 @@ EOF
     chmod +x "$SANDBOX_INSTALL_DIR/devitrify-menubar"
 }
 
-write_fake_launchpad_bundle() {
-    local dst="$1"
-    local bid="$2"
-    local marker="$3"
-    mkdir -p "$dst/Contents"
-    cat > "$dst/Contents/Info.plist" <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>CFBundleIdentifier</key>
-    <string>${bid}</string>
-</dict>
-</plist>
-EOF
-    printf '%s\n' "$marker" > "$dst/Contents/marker"
-}
-
 plist_extract_raw() {
     local plist="$1"
     local keypath="$2"
@@ -317,53 +299,24 @@ test_agent_menubar_nonzero_exit_trips_circuit_breaker() {
     assert_file_contains "$SANDBOX_CALLS_LOG" "circuit breaker open"
 }
 
-test_agent_launchpad_atomic_self_heal_and_failure_cleanup() {
+test_agent_does_not_deploy_or_modify_applications_launchpad() {
     setup_agent_stubs "27.2" "0"
     mkdir -p "$SANDBOX_INSTALL_DIR/Launchpad.app/Contents"
-    printf 'backup-payload\n' > "$SANDBOX_INSTALL_DIR/Launchpad.app/Contents/marker"
+    printf 'legacy-backup\n' > "$SANDBOX_INSTALL_DIR/Launchpad.app/Contents/marker"
 
     run_in_sandbox "$AGENT"
     assert_exit 0
-    assert_file_exists "$SANDBOX_APPS_DIR/Launchpad.app/Contents/marker"
-    assert_file_contains "$SANDBOX_APPS_DIR/Launchpad.app/Contents/marker" "backup-payload"
-    # xattr runs on staged temp bundle before atomic mv
-    assert_file_contains "$SANDBOX_CALLS_LOG" "xattr -cr $SANDBOX_APPS_DIR/.Launchpad.app.tmp."
+    assert_not_exists "$SANDBOX_APPS_DIR/Launchpad.app" \
+        "devitrify-agent must not copy or self-heal Launchpad.app into Applications"
 
-    # Verify failed cp leaves no leftover .Launchpad.app.tmp.*
-    rm -rf "$SANDBOX_APPS_DIR/Launchpad.app"
-    make_recording_stub cp 1 ""
+    # Existing user-installed Launchpad.app must also stay untouched
+    mkdir -p "$SANDBOX_APPS_DIR/Launchpad.app/Contents"
+    printf 'user-installed\n' > "$SANDBOX_APPS_DIR/Launchpad.app/Contents/marker"
     : > "$SANDBOX_CALLS_LOG"
     run_in_sandbox "$AGENT"
     assert_exit 0
-    assert_not_exists "$SANDBOX_APPS_DIR/Launchpad.app"
-    local leftovers
-    leftovers="$(find "$SANDBOX_APPS_DIR" -maxdepth 1 -name '.Launchpad.app.tmp.*' | wc -l | tr -d ' ')"
-    assert_eq "0" "$leftovers" "failed Launchpad self-heal must clean up temp dir"
-    assert_file_contains "$SANDBOX_CALLS_LOG" "Failed to copy Launchpad.app"
-}
-
-test_agent_launchpad_not_overwritten_when_standalone_present() {
-    setup_agent_stubs "27.2" "0"
-    write_fake_launchpad_bundle "$SANDBOX_INSTALL_DIR/Launchpad.app" "com.mac.launchpad" "backup"
-    write_fake_launchpad_bundle "$SANDBOX_APPS_DIR/Launchpad.app" "com.mac.launchpad" "user-updated"
-
-    run_in_sandbox "$AGENT"
-    assert_exit 0
-    assert_file_contains "$SANDBOX_APPS_DIR/Launchpad.app/Contents/marker" "user-updated"
+    assert_file_contains "$SANDBOX_APPS_DIR/Launchpad.app/Contents/marker" "user-installed"
     assert_file_not_contains "$SANDBOX_CALLS_LOG" "xattr"
-}
-
-test_agent_launchpad_upgrades_legacy_stub() {
-    setup_agent_stubs "27.2" "0"
-    write_fake_launchpad_bundle "$SANDBOX_INSTALL_DIR/Launchpad.app" "com.mac.launchpad" "standalone-1.0"
-    write_fake_launchpad_bundle "$SANDBOX_APPS_DIR/Launchpad.app" "com.apple.launchpad.launcher" "legacy-stub"
-
-    run_in_sandbox "$AGENT"
-    assert_exit 0
-    assert_file_contains "$SANDBOX_APPS_DIR/Launchpad.app/Contents/marker" "standalone-1.0"
-    assert_eq "com.mac.launchpad" \
-        "$(plist_extract_raw "$SANDBOX_APPS_DIR/Launchpad.app/Contents/Info.plist" "CFBundleIdentifier")"
-    assert_file_contains "$SANDBOX_CALLS_LOG" "xattr -cr $SANDBOX_APPS_DIR/.Launchpad.app.tmp."
 }
 
 test_agent_retires_legacy_dock_plists_and_restores_stock_dock() {
@@ -525,34 +478,34 @@ test_makefile_disable_enable_status_no_rebuild_and_clean_unique_trash() {
     assert_ne "0" "$LAST_EXIT" "make disable without installed reload binary must fail"
 }
 
-test_makefile_install_launchpad_preserves_signature_and_retires_legacy() {
+test_makefile_install_retires_legacy_without_touching_applications() {
     local fake_build="$SANDBOX/mk-build"
     mkdir -p "$SANDBOX_INSTALL_DIR/Dock.app/Contents/MacOS" \
-             "$SANDBOX_INSTALL_DIR/Frameworks/DynamicDesktop.framework"
+             "$SANDBOX_INSTALL_DIR/Frameworks/DynamicDesktop.framework" \
+             "$SANDBOX_INSTALL_DIR/Launchpad.app/Contents" \
+             "$SANDBOX_APPS_DIR/Launchpad.app/Contents"
     : > "$SANDBOX_INSTALL_DIR/Dock.app/Contents/MacOS/Dock"
     : > "$SANDBOX_INSTALL_DIR/com.apple.Dock.plist"
+    printf 'old-backup\n' > "$SANDBOX_INSTALL_DIR/Launchpad.app/Contents/marker"
+    printf 'user-app\n' > "$SANDBOX_APPS_DIR/Launchpad.app/Contents/marker"
 
     run_in_sandbox /usr/bin/make -C "$REPO_ROOT" \
         ARCHS="-arch arm64" LOADER_ARCHS="-arch arm64" \
         BUILD_DIR="$fake_build" \
         INSTALL_DIR="$SANDBOX_INSTALL_DIR" \
-        APPLICATIONS_DIR="$SANDBOX_APPS_DIR" \
-        install-launchpad
-    assert_exit 0 "make install-launchpad in sandbox must succeed"
+        install
+    assert_exit 0 "make install in sandbox must succeed"
 
-    assert_file_exists "$SANDBOX_APPS_DIR/Launchpad.app/Contents/Info.plist"
-    assert_file_exists "$SANDBOX_INSTALL_DIR/Launchpad.app/Contents/Info.plist"
-    assert_eq "com.mac.launchpad" \
-        "$(plist_extract_raw "$SANDBOX_APPS_DIR/Launchpad.app/Contents/Info.plist" "CFBundleIdentifier")"
-    if ! env -u DYLD_INSERT_LIBRARIES /usr/bin/codesign --verify --deep --strict "$SANDBOX_APPS_DIR/Launchpad.app" >/dev/null 2>&1; then
-        fail_msg "installed Launchpad.app code signature was not preserved"
-    fi
-    if ! env -u DYLD_INSERT_LIBRARIES /usr/bin/codesign --verify --deep --strict "$SANDBOX_INSTALL_DIR/Launchpad.app" >/dev/null 2>&1; then
-        fail_msg "backup Launchpad.app code signature was not preserved"
-    fi
+    assert_file_exists "$SANDBOX_INSTALL_DIR/libDevitrify.dylib"
+    assert_file_exists "$SANDBOX_INSTALL_DIR/DevitrifyCore.dylib"
+    assert_file_exists "$SANDBOX_INSTALL_DIR/devitrify-reload"
+    assert_file_exists "$SANDBOX_INSTALL_DIR/devitrify-agent"
+    assert_file_exists "$SANDBOX_INSTALL_DIR/devitrify-refresh"
     assert_not_exists "$SANDBOX_INSTALL_DIR/Dock.app"
     assert_not_exists "$SANDBOX_INSTALL_DIR/Frameworks"
     assert_not_exists "$SANDBOX_INSTALL_DIR/com.apple.Dock.plist"
+    assert_not_exists "$SANDBOX_INSTALL_DIR/Launchpad.app"
+    assert_file_contains "$SANDBOX_APPS_DIR/Launchpad.app/Contents/marker" "user-app"
 }
 
 printf '=== Running Script, Static & Makefile Tests (tests/test_scripts.sh) ===\n'
@@ -567,9 +520,7 @@ run_test test_agent_sets_dyld_and_runs_reload_login_without_dyld_leak
 run_test test_agent_menubar_stable_windowserver_runs_once
 run_test test_agent_menubar_restarted_windowserver_retries_once
 run_test test_agent_menubar_nonzero_exit_trips_circuit_breaker
-run_test test_agent_launchpad_atomic_self_heal_and_failure_cleanup
-run_test test_agent_launchpad_not_overwritten_when_standalone_present
-run_test test_agent_launchpad_upgrades_legacy_stub
+run_test test_agent_does_not_deploy_or_modify_applications_launchpad
 run_test test_agent_retires_legacy_dock_plists_and_restores_stock_dock
 run_test test_agent_skips_dock_restore_when_no_legacy_plist
 run_test test_refresh_safe_mode
@@ -578,6 +529,6 @@ run_test test_refresh_status_aliases_and_extra_args_forwarded
 run_test test_refresh_passthrough_and_exit_code_propagation
 run_test test_refresh_missing_reload_binary_friendly_error
 run_test test_makefile_disable_enable_status_no_rebuild_and_clean_unique_trash
-run_test test_makefile_install_launchpad_preserves_signature_and_retires_legacy
+run_test test_makefile_install_retires_legacy_without_touching_applications
 
 print_summary "test_scripts.sh"

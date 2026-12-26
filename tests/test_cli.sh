@@ -58,11 +58,10 @@ EOF
 printf "make" >> "$SANDBOX_CALLS_LOG"
 for a in "$@"; do printf " %s" "$a" >> "$SANDBOX_CALLS_LOG"; done
 printf "\n" >> "$SANDBOX_CALLS_LOG"
-if [ "${1:-}" = "install-launchpad" ]; then
-    mkdir -p "$DEVITRIFY_INSTALL_DIR" "$DEVITRIFY_APPLICATIONS_DIR/Launchpad.app/Contents"
+if [ "${1:-}" = "install" ]; then
+    mkdir -p "$DEVITRIFY_INSTALL_DIR"
     : > "$DEVITRIFY_INSTALL_DIR/libDevitrify.dylib"
     : > "$DEVITRIFY_INSTALL_DIR/DevitrifyCore.dylib"
-    : > "$DEVITRIFY_APPLICATIONS_DIR/Launchpad.app/Contents/Info.plist"
     cat > "$DEVITRIFY_INSTALL_DIR/devitrify-refresh" <<'RSH'
 #!/bin/sh
 printf "devitrify-refresh" >> "$SANDBOX_CALLS_LOG"
@@ -196,10 +195,10 @@ test_uninstall_default_yes_strict_regressions() {
 
 EOF
     assert_exit 0 "default Enter at uninstall prompt should uninstall and exit 0"
-    assert_file_contains "$LAST_OUTPUT" "Devitrify + Launchpad have been uninstalled."
+    assert_file_contains "$LAST_OUTPUT" "Devitrify has been uninstalled."
     assert_file_contains "$SANDBOX_CALLS_LOG" "devitrify-reload --disable"
     assert_file_contains "$SANDBOX_CALLS_LOG" "devitrify-menubar --restore"
-    assert_file_contains "$SANDBOX_CALLS_LOG" "killall -TERM Launchpad"
+    assert_file_not_contains "$SANDBOX_CALLS_LOG" "killall -TERM Launchpad"
     assert_file_contains "$SANDBOX_CALLS_LOG" "launchctl unload $SANDBOX_HOME/Library/LaunchAgents/com.devitrify.agent.plist"
     assert_file_contains "$SANDBOX_CALLS_LOG" "launchctl unload $SANDBOX_HOME/Library/LaunchAgents/com.launchpad.agent.plist"
     assert_file_contains "$SANDBOX_CALLS_LOG" "launchctl unload $SANDBOX_USER_DOCK_PLIST"
@@ -227,7 +226,8 @@ EOF
     trash_menubar_hits="$(find "$SANDBOX_HOME/.Trash" -maxdepth 1 -name 'devitrify-menubar*' | wc -l | tr -d ' ')"
     assert_eq "0" "$trash_menubar_hits" "devitrify-menubar must never be placed in ~/.Trash"
 
-    # Regression: BOTH $INSTALL_DIR/Launchpad.app AND $APPLICATIONS_DIR/Launchpad.app must be removed
+    # Regression: legacy $INSTALL_DIR/Launchpad.app backup is cleaned up, while user-installed
+    # $APPLICATIONS_DIR/Launchpad.app is preserved untouched.
     assert_not_exists "$SANDBOX_INSTALL_DIR/DevitrifyCore.dylib"
     assert_not_exists "$SANDBOX_INSTALL_DIR/devitrify-agent"
     assert_not_exists "$SANDBOX_INSTALL_DIR/devitrify-refresh"
@@ -235,14 +235,14 @@ EOF
     assert_not_exists "$SANDBOX_INSTALL_DIR/Frameworks"
     assert_not_exists "$SANDBOX_INSTALL_DIR/com.apple.Dock.plist"
     assert_not_exists "$SANDBOX_INSTALL_DIR/Launchpad.app"
-    assert_not_exists "$SANDBOX_APPS_DIR/Launchpad.app" \
-        "Applications/Launchpad.app must be cleanly removed without Trash basename collision"
+    assert_file_exists "$SANDBOX_APPS_DIR/Launchpad.app/Contents/MacOS/Launchpad" \
+        "user-installed Applications/Launchpad.app must never be removed by Devitrify uninstall"
     assert_not_exists "$SANDBOX_HOME/Library/LaunchAgents/com.launchpad.agent.plist"
     assert_not_exists "$SANDBOX_USER_DOCK_PLIST"
 
     local trash_lp_count
     trash_lp_count="$(find "$SANDBOX_HOME/.Trash" -maxdepth 1 -name 'Launchpad.app.*' | wc -l | tr -d ' ')"
-    assert_eq "2" "$trash_lp_count" "both Launchpad.app bundles should move to unique Trash entries"
+    assert_eq "1" "$trash_lp_count" "only legacy INSTALL_DIR/Launchpad.app backup should move to Trash"
 
     # Deferred cleanup LaunchAgent plist must be valid XML, scoped to Aqua, and work on execution
     local cleanup_plist="$SANDBOX_HOME/Library/LaunchAgents/com.devitrify.agent.plist"
@@ -296,7 +296,7 @@ test_uninstall_partial_install_detected() {
 y
 EOF
     assert_exit 0 "partial install (libDevitrify.dylib only) should trigger uninstall flow"
-    assert_file_contains "$LAST_OUTPUT" "have been uninstalled"
+    assert_file_contains "$LAST_OUTPUT" "has been uninstalled"
 }
 
 test_uninstall_tty_eof_aborts() {
@@ -324,7 +324,7 @@ EOF
     assert_not_exists "$SANDBOX_INSTALL_DIR/Frameworks"
     assert_not_exists "$SANDBOX_INSTALL_DIR/com.apple.Dock.plist"
     assert_not_exists "$SANDBOX_INSTALL_DIR/Launchpad.app"
-    assert_not_exists "$SANDBOX_APPS_DIR/Launchpad.app"
+    assert_file_exists "$SANDBOX_APPS_DIR/Launchpad.app/Contents/MacOS/Launchpad"
 }
 
 test_uninstall_without_trash_falls_back_to_rm() {
@@ -340,7 +340,7 @@ EOF
     assert_not_exists "$SANDBOX_INSTALL_DIR/Frameworks"
     assert_not_exists "$SANDBOX_INSTALL_DIR/com.apple.Dock.plist"
     assert_not_exists "$SANDBOX_INSTALL_DIR/Launchpad.app"
-    assert_not_exists "$SANDBOX_APPS_DIR/Launchpad.app"
+    assert_file_exists "$SANDBOX_APPS_DIR/Launchpad.app/Contents/MacOS/Launchpad"
 }
 
 test_move_to_trash_rejects_unsafe_paths() {
@@ -369,9 +369,9 @@ test_reinstall_declining_uninstall_proceeds() {
 n
 EOF
     assert_exit 0 "declining uninstall should proceed to reinstall"
-    assert_file_contains "$LAST_OUTPUT" "Reinstalling Devitrify + Launchpad..."
+    assert_file_contains "$LAST_OUTPUT" "Reinstalling Devitrify..."
     assert_file_contains "$SANDBOX_CALLS_LOG" "make clean"
-    assert_file_contains "$SANDBOX_CALLS_LOG" "make install-launchpad"
+    assert_file_contains "$SANDBOX_CALLS_LOG" "make install"
     assert_file_contains "$SANDBOX_CALLS_LOG" "devitrify-refresh"
 }
 
@@ -494,7 +494,7 @@ EOF
 
     run_in_sandbox "$CLI" </dev/null
     assert_exit 0 "install must succeed with clang+make even without swiftc"
-    assert_file_contains "$SANDBOX_CALLS_LOG" "make install-launchpad"
+    assert_file_contains "$SANDBOX_CALLS_LOG" "make install"
 }
 
 # --- 7. Security & installation flows ---
@@ -530,7 +530,7 @@ test_install_rejects_symlink_menubar_target() {
 printf "make" >> "$SANDBOX_CALLS_LOG"
 for a in "$@"; do printf " %s" "$a" >> "$SANDBOX_CALLS_LOG"; done
 printf "\n" >> "$SANDBOX_CALLS_LOG"
-if [ "${1:-}" = "install-launchpad" ]; then
+if [ "${1:-}" = "install" ]; then
     mkdir -p "$DEVITRIFY_INSTALL_DIR"
     ln -sf /etc/hosts "$DEVITRIFY_INSTALL_DIR/devitrify-menubar"
 fi
@@ -557,13 +557,13 @@ test_full_install_solarium_disabled_and_legacy_cleanup() {
     run_in_sandbox "$CLI" </dev/null
     assert_exit 0 "fresh install with legacy Dock artifacts should exit 0"
 
-    assert_file_contains "$LAST_OUTPUT" "Installing Devitrify + Launchpad..."
+    assert_file_contains "$LAST_OUTPUT" "Installing Devitrify..."
     assert_file_contains "$LAST_OUTPUT" "Liquid Glass is disabled:"
     assert_file_contains "$LAST_OUTPUT" "Done!"
 
-    # Regression: `make clean` and `make install-launchpad` must be separate invocations
-    assert_file_not_contains "$SANDBOX_CALLS_LOG" "make clean install-launchpad"
-    assert_call_order "$SANDBOX_CALLS_LOG" "make clean" "make install-launchpad"
+    # Regression: `make clean` and `make install` must be separate invocations
+    assert_file_not_contains "$SANDBOX_CALLS_LOG" "make clean install"
+    assert_call_order "$SANDBOX_CALLS_LOG" "make clean" "make install"
 
     # Regression: atomic `sudo rm -f` + `sudo install -o root -g wheel -m 4755` (no cp/chown/chmod TOCTOU)
     assert_call_order "$SANDBOX_CALLS_LOG" \
@@ -599,10 +599,8 @@ test_full_install_solarium_disabled_and_legacy_cleanup() {
     assert_call_order "$SANDBOX_CALLS_LOG" \
         "launchctl load $installed_plist" \
         "devitrify-refresh"
-    # Standalone Launchpad Revived launched quietly in background after refresh
-    assert_call_order "$SANDBOX_CALLS_LOG" \
-        "devitrify-refresh" \
-        "open -g -a $SANDBOX_APPS_DIR/Launchpad.app --args --background"
+    # Installer no longer bundles or launches Launchpad.app
+    assert_file_not_contains "$SANDBOX_CALLS_LOG" "open -g -a"
     # Install delegates Siri AI restart to devitrify-refresh/devitrify-reload (no redundant double killall)
     assert_file_not_contains "$SANDBOX_CALLS_LOG" "killall Siri AI"
 }
@@ -613,7 +611,7 @@ test_install_fallback_restarts_siri_ai_when_refresh_missing() {
 printf "make" >> "$SANDBOX_CALLS_LOG"
 for a in "$@"; do printf " %s" "$a" >> "$SANDBOX_CALLS_LOG"; done
 printf "\n" >> "$SANDBOX_CALLS_LOG"
-if [ "${1:-}" = "install-launchpad" ]; then
+if [ "${1:-}" = "install" ]; then
     mkdir -p "$DEVITRIFY_INSTALL_DIR"
     : > "$DEVITRIFY_INSTALL_DIR/libDevitrify.dylib"
     : > "$DEVITRIFY_INSTALL_DIR/DevitrifyCore.dylib"
@@ -637,7 +635,7 @@ test_full_install_solarium_enabled_message() {
     # Clean fresh install without legacy Dock artifacts must NOT needlessly reload system Dock
     assert_file_not_contains "$SANDBOX_CALLS_LOG" "launchctl load $SANDBOX_SYS_LA_DIR/com.apple.Dock.plist"
     assert_file_not_contains "$SANDBOX_CALLS_LOG" "launchctl start com.apple.Dock.agent"
-    assert_file_contains "$SANDBOX_CALLS_LOG" "open -g -a $SANDBOX_APPS_DIR/Launchpad.app --args --background"
+    assert_file_not_contains "$SANDBOX_CALLS_LOG" "open -g -a"
 }
 
 test_install_make_failure_aborts() {

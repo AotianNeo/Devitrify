@@ -1,8 +1,8 @@
 # Devitrify
 
-Devitrify turns Liquid Glass back into classic frosted glass on **Apple Silicon (`arm64`)** Macs running macOS Tahoe (26) and macOS Golden Gate (27), and restores the classic macOS **Launchpad** in a single unified package.
+Devitrify turns Liquid Glass back into classic frosted glass on **Apple Silicon (`arm64`)** Macs running macOS Tahoe (26) and macOS Golden Gate (27).
 
-With Liquid Glass disabled system-wide, Devitrify keeps all system and third-party apps—including Control Center, Notification Center, Spotlight (Siri AI), QuickTime Player and Screenshot (⌘⇧5), Apple Music, Calculator, System Alerts, and Mac Catalyst apps—working out of the box with classic AppKit and SwiftUI controls, native drop shadows, and uniform Gaussian frosted blur, with zero per-app configuration or whitelist required. At the same time, it restores the classic Launchpad experience removed in macOS 26/27 and automatically self-heals Launchpad across macOS system updates.
+With Liquid Glass disabled system-wide, Devitrify keeps all system and third-party apps—including Control Center, Notification Center, Spotlight (Siri AI), QuickTime Player and Screenshot (⌘⇧5), Apple Music, Calculator, System Alerts, and Mac Catalyst apps—working out of the box with classic AppKit and SwiftUI controls, native drop shadows, and uniform Gaussian frosted blur, with zero per-app configuration or whitelist required.
 
 ## Usage
 1. Ensure you are on an **Apple Silicon (`arm64`)** Mac running macOS 26 or macOS 27
@@ -15,14 +15,15 @@ With Liquid Glass disabled system-wide, Devitrify keeps all system and third-par
 ~/Downloads/Devitrify-main/devitrify
 ```
 
-Tested on macOS Golden Gate 27.2. The installer checks the required AMFI boot arguments, offers to add them if missing, builds Devitrify from source, installs the runtime into `/Users/Shared/.devitrify`, deploys standalone [Launchpad Revived](https://github.com/nfzerox/LaunchpadRevived) into `/Applications/Launchpad.app` without replacing Apple's stock system Dock, registers a single Aqua login agent, and live-injects Devitrify into all already-running GUI apps and system UI services without restarting them.
+Tested on macOS Golden Gate 27.2. The installer checks the required AMFI boot arguments, offers to add them if missing, builds Devitrify from source, installs the runtime into `/Users/Shared/.devitrify`, registers a single Aqua login agent, and live-injects Devitrify into all already-running GUI apps and system UI services without restarting them.
 
-To uninstall and restore system defaults, run the installer script again (prompts for `sudo` to remove the setuid menu bar helper), then log out and back in. Note that uninstalling does **not** automatically re-enable SIP, revert AMFI `boot-args`, or delete `/Library/Preferences/FeatureFlags/Domain/SwiftUI.plist`; revert those manually if desired.
+To uninstall and restore system defaults, run the installer script again (prompts for `sudo` to remove the setuid menu bar helper), then log out and back in. Note that uninstalling does **not** automatically re-enable SIP, revert AMFI `boot-args`, delete `/Library/Preferences/FeatureFlags/Domain/SwiftUI.plist`, or remove user-installed apps in `/Applications`; revert those manually if desired.
+
+## Optional: Classic Launchpad
+Devitrify does not bundle or install Launchpad. If you want the classic macOS Launchpad on macOS 26/27, download and install [Launchpad Revived](https://github.com/nfzerox/LaunchpadRevived) into `/Applications/Launchpad.app` yourself. When Launchpad Revived is installed, Devitrify automatically de-vitrifies its app icons, hot-refreshes its in-memory icon cache on reload/toggle without killing it, and suppresses Spotlight's competing 5-finger trackpad pinch gesture when Launchpad Revived's pinch gesture is enabled.
 
 ## Screenshot
 <img width="1920" alt="Devitrify frosted glass showcase across Calculator, System Alert, Spotlight, and Control Center with Solarium disabled" src="assets/showcase.png" />
-
-<img width="1920" alt="Classic macOS Launchpad restored by Devitrify with Liquid Glass icon borders and squircle plates removed" src="assets/launchpad.png" />
 
 <img width="1920" alt="The same glass panel with Liquid Glass, with Liquid Glass disabled, and with Liquid Glass disabled plus Devitrify" src="assets/screenshot.png" />
 
@@ -49,7 +50,6 @@ make disable          # Unhook and disable Devitrify system-wide in real time (n
 make enable           # Re-enable Devitrify hooks system-wide in real time (no rebuild)
 make status           # Show current hook status and crash-bypass state
 make install-menubar  # Update the setuid menu bar helper (requires sudo)
-make update-launchpad # Pull and verify the latest standalone Launchpad Revived release into assets/
 ```
 
 You can also control an existing installation from anywhere without the source repo via `/Users/Shared/.devitrify/devitrify-refresh`:
@@ -87,4 +87,4 @@ make reload
 - **Liquid Glass App Icon Border & Squircle Plate De-Vitrification**: Inside iconservicesagent and AppKit/CoreUI clients, DevitrifyCore hooks IFGraphicSymbolDescriptor, ISMutableStoreIndex, and CUICatalog named-lookup rendering to suppress Liquid Glass specular borders, drop shadows, and synthetic squircle backplates on both layered vector icons and multi-sized Assets.car icons, while proportionally normalizing Type A free-floating foreground glyphs in Extended sRGB float space.
 - **Lock Screen & Menu Bar Clock Format Separation**: When Solarium is disabled, macOS LoginUIKit falls back to a legacy text view where LUI2BigTimeViewController formats the lock-screen clock using its cached CFLocale and ClockSettings.plist. Because loginwindow runs as a root daemon outside user DYLD injection, the reload tool briefly pulses AppleICUForce24HourTime across AppleTimePreferencesChangedNotification so loginwindow caches 24-hour lock-screen formatting without AM/PM markers, then immediately clears AppleICUForce24HourTime and refreshes com.apple.menuextra.clock so ControlCenter's top-right menu bar clock preserves the user's 12-hour AM/PM format.
 - **Fault-Tolerant Crash Guard**: Both initial loading and live hot-reloads are wrapped in a POSIX signal guard (SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGABRT) and Objective-C exception handler. If any hook ever faults in a process, Devitrify automatically rolls back all swizzles and inline patches in that process and marks it for bypass so the host app continues running without interruption.
-- **Standalone Launchpad Revived Integration**: Bundles the official signed standalone [Launchpad Revived](https://github.com/nfzerox/LaunchpadRevived) app (`com.mac.launchpad`) into `/Applications/Launchpad.app` without replacing Apple's stock system `Dock.app` or requiring Dock shims. Devitrify de-vitrifies icons inside both the stock macOS 26/27 Dock (`DOCKTileLayer` / `IconAppearance`) and Launchpad Revived, hot-refreshes Launchpad's in-memory icon cache on `make reload`/`--enable`/`--disable` without killing the resident app or leaking F4 hotkeys, suppresses Spotlight's competing 5-finger pinch gesture automatically when Launchpad Revived's trackpad gesture is enabled, automatically retires legacy Dock-replacement installs, and self-heals `/Applications/Launchpad.app` if removed by a macOS update while preserving user in-app updates.
+- **Optional Launchpad Revived Compatibility**: Devitrify does not bundle, install, or uninstall [Launchpad Revived](https://github.com/nfzerox/LaunchpadRevived). If the user installs Launchpad Revived (`com.mac.launchpad`) into `/Applications/Launchpad.app`, Devitrify automatically de-vitrifies its icons alongside the stock macOS 26/27 Dock (`DOCKTileLayer` / `IconAppearance`), hot-refreshes its in-memory icon cache on `make reload`/`--enable`/`--disable` without killing the resident app or leaking F4 hotkeys, and suppresses Spotlight's competing 5-finger pinch gesture when Launchpad Revived's trackpad gesture is enabled.

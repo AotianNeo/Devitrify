@@ -1,16 +1,13 @@
 #!/bin/sh
-# Unified Devitrify + Launchpad Revived login agent.
+# Devitrify login agent.
 # 1. Validates installation and sets DYLD_INSERT_LIBRARIES.
 # 2. Applies the 33pt Solarium menu bar height in WindowServer (with crash circuit breaker).
 # 3. Retires any leftover legacy Dock-replacement LaunchAgents and restores Apple's stock Dock.
-# 4. Atomically self-heals /Applications/Launchpad.app if removed by a macOS update or still
-#    holding the legacy com.apple.launchpad.launcher stub, without overwriting user updates.
-# 5. Live-injects DevitrifyCore.dylib into already-running GUI apps.
+# 4. Live-injects DevitrifyCore.dylib into already-running GUI apps.
 
 set -u
 
 INSTALL_DIR=${DEVITRIFY_INSTALL_DIR:-/Users/Shared/.devitrify}
-APPLICATIONS_DIR=${DEVITRIFY_APPLICATIONS_DIR:-/Applications}
 SYSTEM_LAUNCHAGENTS_DIR=${DEVITRIFY_SYSTEM_LAUNCHAGENTS_DIR:-/System/Library/LaunchAgents}
 LEGACY_DIR=${DEVITRIFY_LEGACY_DIR:-/Users/Shared/.launchpad}
 USER_CACHE_DIR=${DEVITRIFY_USER_CACHE_DIR:-$HOME/Library/Caches/com.devitrify}
@@ -23,10 +20,6 @@ SYSCTL_BIN=/usr/sbin/sysctl
 LAUNCHCTL_BIN=/bin/launchctl
 PGREP_BIN=/usr/bin/pgrep
 SLEEP_BIN=/bin/sleep
-CP_BIN=/bin/cp
-MV_BIN=/bin/mv
-XATTR_BIN=/usr/bin/xattr
-PLUTIL_BIN=/usr/bin/plutil
 LOGGER_BIN=/usr/bin/logger
 ENV_BIN=/usr/bin/env
 if [ -n "${DEVITRIFY_TOOL_DIR:-}" ]; then
@@ -34,10 +27,6 @@ if [ -n "${DEVITRIFY_TOOL_DIR:-}" ]; then
     [ -x "$DEVITRIFY_TOOL_DIR/launchctl" ] && LAUNCHCTL_BIN="$DEVITRIFY_TOOL_DIR/launchctl"
     [ -x "$DEVITRIFY_TOOL_DIR/pgrep" ] && PGREP_BIN="$DEVITRIFY_TOOL_DIR/pgrep"
     [ -x "$DEVITRIFY_TOOL_DIR/sleep" ] && SLEEP_BIN="$DEVITRIFY_TOOL_DIR/sleep"
-    [ -x "$DEVITRIFY_TOOL_DIR/cp" ] && CP_BIN="$DEVITRIFY_TOOL_DIR/cp"
-    [ -x "$DEVITRIFY_TOOL_DIR/mv" ] && MV_BIN="$DEVITRIFY_TOOL_DIR/mv"
-    [ -x "$DEVITRIFY_TOOL_DIR/xattr" ] && XATTR_BIN="$DEVITRIFY_TOOL_DIR/xattr"
-    [ -x "$DEVITRIFY_TOOL_DIR/plutil" ] && PLUTIL_BIN="$DEVITRIFY_TOOL_DIR/plutil"
     [ -x "$DEVITRIFY_TOOL_DIR/logger" ] && LOGGER_BIN="$DEVITRIFY_TOOL_DIR/logger"
     [ -x "$DEVITRIFY_TOOL_DIR/env" ] && ENV_BIN="$DEVITRIFY_TOOL_DIR/env"
 fi
@@ -139,38 +128,6 @@ done
 if [ "$legacy_dock_found" -eq 1 ]; then
     "$LAUNCHCTL_BIN" load "$SYSTEM_LAUNCHAGENTS_DIR/com.apple.Dock.plist" >/dev/null 2>&1 || true
     "$LAUNCHCTL_BIN" start com.apple.Dock.agent >/dev/null 2>&1 || true
-fi
-
-# Atomically self-heal /Applications/Launchpad.app if removed by a macOS update or still
-# holding the legacy Apple stub (com.apple.launchpad.launcher). Never overwrite standalone
-# Launchpad Revived (com.mac.launchpad) so in-app updates are preserved.
-needs_lp_heal=0
-if [ ! -e "$APPLICATIONS_DIR/Launchpad.app" ] && [ ! -L "$APPLICATIONS_DIR/Launchpad.app" ]; then
-    needs_lp_heal=1
-elif [ -f "$APPLICATIONS_DIR/Launchpad.app/Contents/Info.plist" ] && [ ! -L "$APPLICATIONS_DIR/Launchpad.app" ]; then
-    existing_lp_bid=$("$PLUTIL_BIN" -extract CFBundleIdentifier raw -o - "$APPLICATIONS_DIR/Launchpad.app/Contents/Info.plist" 2>/dev/null || true)
-    if [ "$existing_lp_bid" = "com.apple.launchpad.launcher" ]; then
-        needs_lp_heal=1
-    fi
-fi
-
-if [ "$needs_lp_heal" -eq 1 ] && \
-   [ -d "$INSTALL_DIR/Launchpad.app" ] && [ ! -L "$INSTALL_DIR/Launchpad.app" ]; then
-    lp_tmp="$APPLICATIONS_DIR/.Launchpad.app.tmp.$$"
-    rm -rf "$lp_tmp" 2>/dev/null || true
-    if "$CP_BIN" -R "$INSTALL_DIR/Launchpad.app" "$lp_tmp" 2>/dev/null; then
-        "$XATTR_BIN" -cr "$lp_tmp" 2>/dev/null || true
-        if [ -e "$APPLICATIONS_DIR/Launchpad.app" ]; then
-            rm -rf "$APPLICATIONS_DIR/Launchpad.app" 2>/dev/null || true
-        fi
-        if ! "$MV_BIN" -f "$lp_tmp" "$APPLICATIONS_DIR/Launchpad.app" 2>/dev/null; then
-            rm -rf "$lp_tmp" 2>/dev/null || true
-            log_err "Failed to move self-healed Launchpad.app into $APPLICATIONS_DIR."
-        fi
-    else
-        rm -rf "$lp_tmp" 2>/dev/null || true
-        log_err "Failed to copy Launchpad.app into $APPLICATIONS_DIR."
-    fi
 fi
 
 if [ -x "$INSTALL_DIR/devitrify-reload" ]; then

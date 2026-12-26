@@ -61,7 +61,7 @@ static NSString *dv_test_installDir(void) {
 #define DEVITRIFY_CORE_PATH     [DEVITRIFY_INSTALL_DIR stringByAppendingPathComponent:@"DevitrifyCore.dylib"]
 #define DEVITRIFY_LOADER_PATH   [DEVITRIFY_INSTALL_DIR stringByAppendingPathComponent:@"libDevitrify.dylib"]
 #define DEVITRIFY_CLASSIC_DOCK_PATH [DEVITRIFY_INSTALL_DIR stringByAppendingPathComponent:@"Dock.app/Contents/MacOS/Dock"]
-#define DEVITRIFY_LAUNCHPAD_APP_PATH (s_dv_test_launchpad_app_path ?: [DEVITRIFY_INSTALL_DIR stringByAppendingPathComponent:@"Launchpad.app"])
+#define DEVITRIFY_LAUNCHPAD_APP_PATH (s_dv_test_launchpad_app_path ?: [DEVITRIFY_INSTALL_DIR stringByAppendingPathComponent:@"_test_applications/Launchpad.app"])
 #else
 #define DEVITRIFY_INSTALL_DIR   @"/Users/Shared/.devitrify"
 #define DEVITRIFY_DISABLED_PATH DEVITRIFY_INSTALL_DIR @"/disabled"
@@ -2023,15 +2023,7 @@ static BOOL dv_isStandaloneLaunchpadBundleAtPath(NSString *appPath) {
 }
 
 static BOOL dv_isStandaloneLaunchpadInstalledOnDisk(void) {
-    if (dv_isStandaloneLaunchpadBundleAtPath(DEVITRIFY_LAUNCHPAD_APP_PATH)) {
-        return YES;
-    }
-    NSString *backupApp = [DEVITRIFY_INSTALL_DIR stringByAppendingPathComponent:@"Launchpad.app"];
-    if (![backupApp isEqualToString:DEVITRIFY_LAUNCHPAD_APP_PATH] &&
-        dv_isStandaloneLaunchpadBundleAtPath(backupApp)) {
-        return YES;
-    }
-    return NO;
+    return dv_isStandaloneLaunchpadBundleAtPath(DEVITRIFY_LAUNCHPAD_APP_PATH);
 }
 
 static BOOL dv_isStandaloneLaunchpadPinchEnabled(void) {

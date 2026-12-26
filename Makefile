@@ -8,12 +8,10 @@ ARCHS ?= -arch arm64 -arch arm64e
 LOADER_ARCHS ?= $(ARCHS) -arch x86_64
 CFLAGS = -O2 -Wall -Wextra $(ARCHS)
 INSTALL_DIR ?= /Users/Shared/.devitrify
-APPLICATIONS_DIR ?= /Applications
 BUILD_DIR ?= build
 TEST_BUILD_DIR ?= build-test
 COV_BUILD_DIR ?= build-cov
 TEST_ARCH ?= arm64
-LAUNCHPAD_ZIP_URL ?= https://github.com/nfzerox/LaunchpadRevived/releases/latest/download/Launchpad.zip
 
 # codesign must not run with a previous Devitrify build injected into it.
 SIGN = env -u DYLD_INSERT_LIBRARIES codesign -s - -f
@@ -81,7 +79,11 @@ install: all
 	cp "$(BUILD_DIR)/devitrify-reload" "$(INSTALL_DIR)/devitrify-reload.new" && chmod +x "$(INSTALL_DIR)/devitrify-reload.new" && mv -f "$(INSTALL_DIR)/devitrify-reload.new" "$(INSTALL_DIR)/devitrify-reload"; \
 	cp assets/devitrify-agent "$(INSTALL_DIR)/devitrify-agent.new" && chmod +x "$(INSTALL_DIR)/devitrify-agent.new" && mv -f "$(INSTALL_DIR)/devitrify-agent.new" "$(INSTALL_DIR)/devitrify-agent"; \
 	cp assets/devitrify-refresh "$(INSTALL_DIR)/devitrify-refresh.new" && chmod +x "$(INSTALL_DIR)/devitrify-refresh.new" && mv -f "$(INSTALL_DIR)/devitrify-refresh.new" "$(INSTALL_DIR)/devitrify-refresh"; \
-	move_to_trash "$(INSTALL_DIR)/reload/current"
+	move_to_trash "$(INSTALL_DIR)/reload/current"; \
+	move_to_trash "$(INSTALL_DIR)/Launchpad.app"; \
+	move_to_trash "$(INSTALL_DIR)/Dock.app"; \
+	move_to_trash "$(INSTALL_DIR)/Frameworks"; \
+	move_to_trash "$(INSTALL_DIR)/com.apple.Dock.plist"
 
 install-menubar: $(BUILD_DIR)/devitrify-menubar
 	@set -e; \
@@ -95,58 +97,6 @@ install-menubar: $(BUILD_DIR)/devitrify-menubar
 	if [ -L "$(INSTALL_DIR)/devitrify-menubar" ]; then echo "Error: $(INSTALL_DIR)/devitrify-menubar must not be a symlink" >&2; exit 1; fi; \
 	sudo rm -f "$(INSTALL_DIR)/devitrify-menubar"; \
 	sudo install -o root -g wheel -m 4755 "$(BUILD_DIR)/devitrify-menubar" "$(INSTALL_DIR)/devitrify-menubar"
-
-# Preserve Launchpad Revived's original code signature and embedded SMJobBless uninstall helper,
-# and retire any legacy Dock-replacement artifacts from previous Devitrify installations.
-install-launchpad: install
-	@set -e; \
-	$(MOVE_TO_TRASH_SH); \
-	printf "[Devitrify Launchpad] Installing standalone Launchpad Revived into %s and %s...\n" "$(APPLICATIONS_DIR)" "$(INSTALL_DIR)"; \
-	if [ ! -f assets/Launchpad.app/Contents/Info.plist ]; then \
-		echo "Error: assets/Launchpad.app is missing." >&2; \
-		exit 1; \
-	fi; \
-	LP_APP_STAGE="$(APPLICATIONS_DIR)/.Launchpad.app.new.$$$$"; \
-	LP_BAK_STAGE="$(INSTALL_DIR)/Launchpad.app.new.$$$$"; \
-	trap 'rm -rf "$$LP_APP_STAGE" "$$LP_BAK_STAGE"' EXIT INT TERM HUP; \
-	mkdir -p "$(APPLICATIONS_DIR)"; \
-	/usr/bin/ditto --noextattr --noacl assets/Launchpad.app "$$LP_APP_STAGE"; \
-	env -u DYLD_INSERT_LIBRARIES codesign --verify --deep --strict "$$LP_APP_STAGE"; \
-	/usr/bin/ditto --noextattr --noacl "$$LP_APP_STAGE" "$$LP_BAK_STAGE"; \
-	move_to_trash "$(APPLICATIONS_DIR)/Launchpad.app"; \
-	mv -f "$$LP_APP_STAGE" "$(APPLICATIONS_DIR)/Launchpad.app"; \
-	move_to_trash "$(INSTALL_DIR)/Launchpad.app"; \
-	mv -f "$$LP_BAK_STAGE" "$(INSTALL_DIR)/Launchpad.app"; \
-	move_to_trash "$(INSTALL_DIR)/Dock.app"; \
-	move_to_trash "$(INSTALL_DIR)/Frameworks"; \
-	move_to_trash "$(INSTALL_DIR)/com.apple.Dock.plist"
-
-update-launchpad:
-	@set -e; \
-	$(MOVE_TO_TRASH_SH); \
-	TMPDIR_ULP=$$(mktemp -d "$${TMPDIR:-/tmp}/devitrify-ulp.XXXXXX"); \
-	STAGE_ASSET="assets/.Launchpad.app.new.$$$$"; \
-	trap 'rm -rf "$$TMPDIR_ULP" "$$STAGE_ASSET"' EXIT INT TERM HUP; \
-	printf "[Devitrify Launchpad] Downloading latest Launchpad Revived from %s...\n" "$(LAUNCHPAD_ZIP_URL)"; \
-	/usr/bin/curl -fsSL "$(LAUNCHPAD_ZIP_URL)" -o "$$TMPDIR_ULP/Launchpad.zip"; \
-	/usr/bin/ditto -x -k "$$TMPDIR_ULP/Launchpad.zip" "$$TMPDIR_ULP/unpacked"; \
-	SRC_APP="$$TMPDIR_ULP/unpacked/Launchpad/Launchpad.app"; \
-	if [ ! -d "$$SRC_APP" ]; then SRC_APP="$$TMPDIR_ULP/unpacked/Launchpad.app"; fi; \
-	if [ ! -f "$$SRC_APP/Contents/Info.plist" ]; then \
-		echo "Error: downloaded archive does not contain Launchpad.app." >&2; \
-		exit 1; \
-	fi; \
-	BID=$$(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "$$SRC_APP/Contents/Info.plist" 2>/dev/null || true); \
-	if [ "$$BID" != "com.mac.launchpad" ]; then \
-		echo "Error: unexpected Launchpad bundle identifier '$$BID' (expected com.mac.launchpad)." >&2; \
-		exit 1; \
-	fi; \
-	env -u DYLD_INSERT_LIBRARIES codesign --verify --deep --strict "$$SRC_APP"; \
-	/usr/bin/ditto --noextattr --noacl "$$SRC_APP" "$$STAGE_ASSET"; \
-	move_to_trash "assets/Launchpad.app"; \
-	mv -f "$$STAGE_ASSET" "assets/Launchpad.app"; \
-	VER=$$(/usr/bin/plutil -extract CFBundleShortVersionString raw -o - "assets/Launchpad.app/Contents/Info.plist" 2>/dev/null || printf 'unknown'); \
-	printf "[Devitrify Launchpad] Updated assets/Launchpad.app to version %s.\n" "$$VER"
 
 reload: install
 	env -u DYLD_INSERT_LIBRARIES "$(INSTALL_DIR)/devitrify-reload"
@@ -239,4 +189,4 @@ coverage:
 		-ignore-filename-regex='(^|/)tests/' \
 		"$$@" src/ > "$$COV_DIR/coverage.json"
 
-.PHONY: all install install-menubar install-launchpad update-launchpad reload disable enable status clean test coverage
+.PHONY: all install install-menubar reload disable enable status clean test coverage

@@ -3346,17 +3346,17 @@ static void test_spotlight_trackpad_launchpad_fix(void) {
     T_EQ_INT(defaults.origCalls, 7);
     dv_setHooksDisabled(NO);
 
-    //    - Backup bundle in $INSTALL_DIR/Launchpad.app also detected when /Applications copy absent
+    //    - Legacy backup copy in $INSTALL_DIR/Launchpad.app is ignored; only user-installed /Applications/Launchpad.app counts
     [fm removeItemAtPath:standaloneApp error:nil];
     T_CHECK(dv_isStandaloneLaunchpadInstalledOnDisk() == NO);
-    NSString *backupApp = [g_temp_root stringByAppendingPathComponent:@"Launchpad.app"];
-    NSString *backupInfo = [backupApp stringByAppendingPathComponent:@"Contents/Info.plist"];
-    [fm createDirectoryAtPath:[backupApp stringByAppendingPathComponent:@"Contents"]
+    NSString *legacyBackupApp = [g_temp_root stringByAppendingPathComponent:@"Launchpad.app"];
+    NSString *legacyBackupInfo = [legacyBackupApp stringByAppendingPathComponent:@"Contents/Info.plist"];
+    [fm createDirectoryAtPath:[legacyBackupApp stringByAppendingPathComponent:@"Contents"]
         withIntermediateDirectories:YES attributes:nil error:nil];
-    [@{@"CFBundleIdentifier": @"com.mac.launchpad"} writeToFile:backupInfo atomically:YES];
-    T_CHECK(dv_isStandaloneLaunchpadInstalledOnDisk() == YES);
-    T_CHECK([[defaults trackpadAppBrowseEnabled] isEqual:@NO]);
-    [fm removeItemAtPath:backupApp error:nil];
+    [@{@"CFBundleIdentifier": @"com.mac.launchpad"} writeToFile:legacyBackupInfo atomically:YES];
+    T_CHECK(dv_isStandaloneLaunchpadInstalledOnDisk() == NO);
+    T_CHECK([[defaults trackpadAppBrowseEnabled] isEqual:@YES]);
+    [fm removeItemAtPath:legacyBackupApp error:nil];
     [fm removeItemAtPath:[g_temp_root stringByAppendingPathComponent:@"StandaloneApps"] error:nil];
     dv_restoreAllSwizzlesAndPatches();
 
