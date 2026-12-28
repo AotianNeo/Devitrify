@@ -397,7 +397,8 @@ static void test_headless_denylist_and_framework_detection(void) {
         "/System/Library/PrivateFrameworks/PhotoLibraryServices.framework/Support/photolibraryd",
         "/System/Library/PrivateFrameworks/PassKitCore.framework/passd",
         "/System/Library/PrivateFrameworks/People.framework/peopled",
-        "/System/Library/CoreServices/diagnostics_agent"
+        "/System/Library/CoreServices/diagnostics_agent",
+        "/System/Library/PrivateFrameworks/AXAssetLoader.framework/Support/axassetsd"
     };
     for (size_t i = 0; i < sizeof(denied) / sizeof(denied[0]); i++) {
         DV_ASSERT_EQ(1, is_headless_daemon_or_helper_path(denied[i]));

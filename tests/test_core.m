@@ -181,6 +181,7 @@ static void dv_test_reset_state(void) {
     s_dv_test_nsapp_override = nil;
     s_dv_test_notify_register_dispatch = NULL;
     s_dv_test_reload_dlopen = NULL;
+    s_dv_test_pretend_not_main_thread = NO;
 
     dv_setHooksDisabled(NO);
     s_core_in_solarium_compute_values = 0;
@@ -1096,6 +1097,7 @@ static void test_env_loader_disk_sanitize_and_headless(void) {
         @"/System/Library/PrivateFrameworks/PassKitCore.framework/passd",
         @"/System/Library/PrivateFrameworks/People.framework/peopled",
         @"/System/Library/CoreServices/diagnostics_agent",
+        @"/System/Library/PrivateFrameworks/AXAssetLoader.framework/Support/axassetsd",
     ];
     for (NSString *p in headless) {
         s_dv_test_exe_path = p;
@@ -1868,7 +1870,7 @@ static void test_fault_tolerant_signal_chaining_hot_reload_and_init(void) {
     [NSFileManager.defaultManager removeItemAtPath:bypassPath error:nil];
     dv_setHooksDisabled(NO);
 
-    // dv_refreshLiveWindows on main thread and via background dispatch
+    // dv_refreshLiveWindows on main thread, via background dispatch, and under dispatch_main() simulation
     dv_refreshLiveWindows(YES);
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
@@ -1877,6 +1879,21 @@ static void test_fault_tolerant_signal_chaining_hot_reload_and_init(void) {
     });
     dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)));
     CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, false);
+
+    // Regression: in dispatch_main() daemons where [NSThread isMainThread] is NO on main queue,
+    // dv_isOnMainQueue() still recognizes main queue and never enters a self-dispatch spin loop.
+    s_dv_test_pretend_not_main_thread = YES;
+    T_CHECK(dv_isOnMainQueue() == YES);
+    dv_refreshLiveWindows(YES);
+    dispatch_semaphore_t dmWinSem = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        T_CHECK(dv_isOnMainQueue() == NO);
+        dv_refreshLiveWindows(NO);
+        dispatch_semaphore_signal(dmWinSem);
+    });
+    dispatch_semaphore_wait(dmWinSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)));
+    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, false);
+    s_dv_test_pretend_not_main_thread = NO;
 
     // P2-3 regression: dv_performHotReload rejects symlinks, world-writable files, and paths outside install dir
     s_dv_test_reload_dlopen = dv_stub_reload_dlopen;
@@ -3627,6 +3644,26 @@ static void test_dock_classic_sequoia_floor(void) {
     dv_refreshLiveDockFloors(YES);
     T_CHECK(dv_find_sublayer_named(floor, @"dv_classicDockFloor") != nil);
     T_CHECK(glassRoot.hidden == YES);
+
+    // 6. Regression: dispatch_main() simulation where [NSThread isMainThread] == NO on main queue
+    //    must update tracked Dock floors without re-enqueueing infinitely.
+    s_dv_test_pretend_not_main_thread = YES;
+    T_CHECK(dv_isOnMainQueue() == YES);
+    dv_refreshLiveDockFloors(NO);
+    T_CHECK(dv_find_sublayer_named(floor, @"dv_classicDockFloor") == nil);
+    T_CHECK(glassRoot.hidden == NO);
+
+    dispatch_semaphore_t dmDockSem = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        T_CHECK(dv_isOnMainQueue() == NO);
+        dv_refreshLiveDockFloors(YES);
+        dispatch_semaphore_signal(dmDockSem);
+    });
+    dispatch_semaphore_wait(dmDockSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)));
+    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, false);
+    T_CHECK(dv_find_sublayer_named(floor, @"dv_classicDockFloor") != nil);
+    T_CHECK(glassRoot.hidden == YES);
+    s_dv_test_pretend_not_main_thread = NO;
 
     dv_refreshLiveDockFloors(NO);
     dv_restoreAllSwizzlesAndPatches();

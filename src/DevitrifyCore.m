@@ -50,6 +50,7 @@ static BOOL s_dv_test_use_nsapp_override = NO;
 static id s_dv_test_nsapp_override = nil;
 static int (*s_dv_test_notify_register_dispatch)(const char *, int *, dispatch_queue_t, notify_handler_t) = NULL;
 static void *(*s_dv_test_reload_dlopen)(const char *, int) = NULL;
+static BOOL s_dv_test_pretend_not_main_thread = NO;
 static NSString *dv_test_installDir(void) {
     return s_dv_test_install_dir ?: @"/tmp/devitrify-testing-unset";
 }
@@ -84,6 +85,21 @@ static inline BOOL dv_hooksDisabled(void) {
 
 static inline void dv_setHooksDisabled(BOOL disabled) {
     atomic_store_explicit(&s_core_hooks_disabled, disabled ? 1 : 0, memory_order_release);
+}
+
+// In dispatch_main()-driven daemons (e.g. iconservicesagent), the main queue drains on
+// pthread workqueue threads where [NSThread isMainThread] (pthread_main_np()) is NO.
+// Checking the current dispatch queue label recognizes main-queue execution accurately
+// and avoids misclassifying it as a background thread.
+static BOOL dv_isOnMainQueue(void) {
+#ifdef DEVITRIFY_TESTING
+    if (!s_dv_test_pretend_not_main_thread && [NSThread isMainThread]) return YES;
+#else
+    if ([NSThread isMainThread]) return YES;
+#endif
+    const char *cur = dispatch_queue_get_label(DISPATCH_CURRENT_QUEUE_LABEL);
+    const char *mainLbl = dispatch_queue_get_label(dispatch_get_main_queue());
+    return (cur && mainLbl && strcmp(cur, mainLbl) == 0);
 }
 
 static BOOL dv_isSafeBoot(void) {
@@ -2240,13 +2256,7 @@ static void dv_refreshSubviewsRecursively(NSView *v, BOOL hooksActive) {
     }
 }
 
-static void dv_refreshLiveWindows(BOOL hooksActive) {
-    if (![NSThread isMainThread]) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            dv_refreshLiveWindows(hooksActive);
-        });
-        return;
-    }
+static void dv_refreshLiveWindowsOnMainQueue(BOOL hooksActive) {
     NSMenu *help = NSApp.helpMenu;
     if (help) {
         NSInteger idx = [help indexOfItemWithTitle:@"Keep Liquid Glass"];
@@ -2279,6 +2289,16 @@ static void dv_refreshLiveWindows(BOOL hooksActive) {
     dv_refreshLiveStatusBarWindows(hooksActive);
     [NSNotificationCenter.defaultCenter postNotificationName:NSApplicationDidChangeScreenParametersNotification
                                                       object:NSApp];
+}
+
+static void dv_refreshLiveWindows(BOOL hooksActive) {
+    if (!dv_isOnMainQueue()) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            dv_refreshLiveWindowsOnMainQueue(hooksActive);
+        });
+        return;
+    }
+    dv_refreshLiveWindowsOnMainQueue(hooksActive);
 }
 
 #pragma mark - Fault-Tolerant Execution Guard & Hot-Reload Listener
@@ -2411,7 +2431,7 @@ static void dv_runInitOnMainThread(void);
 
 __attribute__((visibility("default")))
 void DevitrifyCoreReapply(void) {
-    if (![NSThread isMainThread]) {
+    if (!dv_isOnMainQueue()) {
         dispatch_async(dispatch_get_main_queue(), ^{
             dv_runInitOnMainThread();
         });
@@ -4242,13 +4262,17 @@ static void dv_updateDockModernFloorLayer(CALayer *floor, BOOL active) {
     }
 }
 
-static void dv_refreshLiveDockFloors(BOOL hooksActive) {
-    if (![NSThread isMainThread]) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            dv_refreshLiveDockFloors(hooksActive);
-        });
-        return;
-    }
+static BOOL dv_hasTrackedDockFloors(void) {
+    Class host = dv_hostClass();
+    const void *key = (const void *)sel_registerName("dv_liveDockFloors");
+    os_unfair_lock_lock(&s_registry_lock);
+    NSHashTable<CALayer *> *table = objc_getAssociatedObject(host, key);
+    BOOL hasAny = (table != nil && table.count > 0);
+    os_unfair_lock_unlock(&s_registry_lock);
+    return hasAny;
+}
+
+static void dv_refreshLiveDockFloorsOnMainQueue(BOOL hooksActive) {
     NSArray<CALayer *> *floors = nil;
     os_unfair_lock_lock(&s_registry_lock);
     floors = [dv_liveDockFloorsLocked() allObjects];
@@ -4256,6 +4280,19 @@ static void dv_refreshLiveDockFloors(BOOL hooksActive) {
     for (CALayer *floor in floors) {
         dv_updateDockModernFloorLayer(floor, hooksActive);
     }
+}
+
+static void dv_refreshLiveDockFloors(BOOL hooksActive) {
+    if (!dv_hasTrackedDockFloors()) {
+        return;
+    }
+    if (!dv_isOnMainQueue()) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            dv_refreshLiveDockFloorsOnMainQueue(hooksActive);
+        });
+        return;
+    }
+    dv_refreshLiveDockFloorsOnMainQueue(hooksActive);
 }
 
 #ifndef DEVITRIFY_TESTING
@@ -4437,6 +4474,7 @@ static BOOL dv_isHeadlessDaemonOrHelper(void) {
     if ([exe containsString:@"/PassKitCore.framework/passd"]) return YES;
     if ([exe containsString:@"/People.framework/peopled"]) return YES;
     if ([exe containsString:@"/CoreServices/diagnostics_agent"]) return YES;
+    if ([exe containsString:@"/AXAssetLoader.framework/Support/axassetsd"]) return YES;
     return NO;
 }
 
@@ -4510,7 +4548,7 @@ static void dv_runInitOnMainThread(void) {
 __attribute__((constructor))
 #endif
 static void DevitrifyInit(void) {
-    if (![NSThread isMainThread]) {
+    if (!dv_isOnMainQueue()) {
         dispatch_async(dispatch_get_main_queue(), ^{
             dv_runInitOnMainThread();
         });

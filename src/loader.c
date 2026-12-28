@@ -164,6 +164,7 @@ static int is_headless_daemon_or_helper_path(const char *exe) {
     if (strstr(exe, "/PassKitCore.framework/passd") != NULL) return 1;
     if (strstr(exe, "/People.framework/peopled") != NULL) return 1;
     if (strstr(exe, "/CoreServices/diagnostics_agent") != NULL) return 1;
+    if (strstr(exe, "/AXAssetLoader.framework/Support/axassetsd") != NULL) return 1;
     return 0;
 }
 
