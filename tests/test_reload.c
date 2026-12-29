@@ -2331,6 +2331,137 @@ static void test_menubar_agent_restart_regressions(void) {
     close_tracked_lock_fd();
 }
 
+static void test_login_dock_injection_regressions(void) {
+    char loader_path[PATH_MAX];
+    snprintf(loader_path, sizeof(loader_path), "%s/libDevitrify.dylib", g_rl_install);
+    char *argv_login[] = { "devitrify-reload", "--login" };
+    char *argv_status[] = { "devitrify-reload", "--status" };
+
+    // 1. Login with uninjected Dock (spawned before launchctl setenv) restarts Dock once
+    //    AFTER launchctl setenv DYLD_INSERT_LIBRARIES and iconservicesagent restart, without killing Finder.
+    reset_rl_state();
+    write_file(loader_path, "FAKE_LOADER");
+    chmod(loader_path, 0755);
+    g_mock_procs[0] = (mock_proc_t){
+        .pid = 837, .info_count = 1, .shared_cache_slide = 0x10000000ULL,
+        .images = { "/System/Library/PrivateFrameworks/IconServices.framework/Versions/A/IconServices" }
+    };
+    g_mock_proc_count = 1;
+    g_fake_apps = @[
+        make_app(837, @"/System/Library/CoreServices/Dock.app", NSApplicationActivationPolicyAccessory, @"com.apple.dock", @"/System/Library/CoreServices/Dock.app/Contents/MacOS/Dock", @"Dock"),
+    ];
+    DV_ASSERT_EQ(0, reload_main(2, argv_login));
+    assert_no_shell_spawned();
+    DV_ASSERT_EQ(0, count_killall_target_spawns("Finder"));
+    DV_ASSERT_EQ(1, count_killall_target_spawns("Dock"));
+    int setenv_idx = find_setenv_dyld_insert_spawn(loader_path);
+    int isa_idx = -1;
+    for (int i = 0; i < g_spawn_calls && i < MAX_SPAWN_RECORDS; i++) {
+        if (strcmp(g_spawn_joined[i], "/usr/bin/killall -9 iconservicesagent") == 0) {
+            isa_idx = i;
+            break;
+        }
+    }
+    int dock_idx = find_killall_target_spawn("Dock");
+    DV_ASSERT(setenv_idx >= 0);
+    DV_ASSERT(isa_idx > setenv_idx);
+    DV_ASSERT(dock_idx > isa_idx);
+    DV_ASSERT_EQ(true, g_spawn_quiet[dock_idx]);
+    DV_ASSERT_EQ(0, g_ports_live);
+
+    // 2. Login with Dock missing only DevitrifyCore or missing only libDevitrify.dylib still restarts Dock once.
+    reset_rl_state();
+    write_file(loader_path, "FAKE_LOADER");
+    chmod(loader_path, 0755);
+    g_mock_procs[0] = (mock_proc_t){
+        .pid = 838, .info_count = 1, .shared_cache_slide = 0x10000000ULL,
+        .images = { "/Users/Shared/.devitrify/libDevitrify.dylib" }
+    };
+    g_mock_proc_count = 1;
+    g_fake_apps = @[
+        make_app(838, @"/System/Library/CoreServices/Dock.app", NSApplicationActivationPolicyAccessory, @"com.apple.dock", @"/System/Library/CoreServices/Dock.app/Contents/MacOS/Dock", @"Dock"),
+    ];
+    DV_ASSERT_EQ(0, reload_main(2, argv_login));
+    DV_ASSERT_EQ(1, count_killall_target_spawns("Dock"));
+    DV_ASSERT_EQ(0, g_ports_live);
+
+    reset_rl_state();
+    write_file(loader_path, "FAKE_LOADER");
+    chmod(loader_path, 0755);
+    g_mock_procs[0] = (mock_proc_t){
+        .pid = 839, .info_count = 1, .shared_cache_slide = 0x10000000ULL,
+        .images = { "/Users/Shared/.devitrify/reload/DevitrifyCore.123.dylib" }
+    };
+    g_mock_proc_count = 1;
+    g_fake_apps = @[
+        make_app(839, @"/System/Library/CoreServices/Dock.app", NSApplicationActivationPolicyAccessory, @"com.apple.dock", @"/System/Library/CoreServices/Dock.app/Contents/MacOS/Dock", @"Dock"),
+    ];
+    DV_ASSERT_EQ(0, reload_main(2, argv_login));
+    DV_ASSERT_EQ(1, count_killall_target_spawns("Dock"));
+    DV_ASSERT_EQ(0, g_ports_live);
+
+    // 3. Login with Dock ALREADY having both libDevitrify.dylib and DevitrifyCore never restarts Dock.
+    reset_rl_state();
+    write_file(loader_path, "FAKE_LOADER");
+    chmod(loader_path, 0755);
+    g_mock_procs[0] = (mock_proc_t){
+        .pid = 840, .info_count = 2, .shared_cache_slide = 0x10000000ULL,
+        .images = { "/Users/Shared/.devitrify/libDevitrify.dylib", "/Users/Shared/.devitrify/reload/DevitrifyCore.123.dylib" }
+    };
+    g_mock_proc_count = 1;
+    g_fake_apps = @[
+        make_app(840, @"/System/Library/CoreServices/Dock.app", NSApplicationActivationPolicyAccessory, @"com.apple.dock", @"/System/Library/CoreServices/Dock.app/Contents/MacOS/Dock", @"Dock"),
+    ];
+    DV_ASSERT_EQ(0, reload_main(2, argv_login));
+    DV_ASSERT_EQ(0, count_killall_target_spawns("Dock"));
+    DV_ASSERT_EQ(0, g_ports_live);
+
+    // 4. Login with Dock crash-bypassed skips restarting Dock even when uninjected.
+    reset_rl_state();
+    write_file(loader_path, "FAKE_LOADER");
+    chmod(loader_path, 0755);
+    char dock_bp[PATH_MAX];
+    snprintf(dock_bp, sizeof(dock_bp), "%s/Dock.bypass", g_rl_bypass);
+    write_file(dock_bp, "signal=11\n");
+    g_mock_procs[0] = (mock_proc_t){
+        .pid = 841, .info_count = 1, .shared_cache_slide = 0x10000000ULL,
+        .images = { "/System/Library/PrivateFrameworks/IconServices.framework/Versions/A/IconServices" }
+    };
+    g_mock_proc_count = 1;
+    g_fake_apps = @[
+        make_app(841, @"/System/Library/CoreServices/Dock.app", NSApplicationActivationPolicyAccessory, @"com.apple.dock", @"/System/Library/CoreServices/Dock.app/Contents/MacOS/Dock", @"Dock"),
+    ];
+    DV_ASSERT_EQ(0, reload_main(2, argv_login));
+    DV_ASSERT_EQ(0, count_killall_target_spawns("Dock"));
+    DV_ASSERT_EQ(0, g_ports_live);
+
+    // 5. Login with Dock task_for_pid failure does not blindly restart Dock, and --status stays read-only.
+    reset_rl_state();
+    g_mock_procs[0] = (mock_proc_t){ .pid = 842, .task_for_pid_fail = 1 };
+    g_mock_proc_count = 1;
+    g_fake_apps = @[
+        make_app(842, @"/System/Library/CoreServices/Dock.app", NSApplicationActivationPolicyAccessory, @"com.apple.dock", @"/System/Library/CoreServices/Dock.app/Contents/MacOS/Dock", @"Dock"),
+    ];
+    DV_ASSERT_EQ(0, reload_main(2, argv_login));
+    DV_ASSERT_EQ(0, count_killall_target_spawns("Dock"));
+    DV_ASSERT_EQ(0, g_ports_live);
+
+    reset_rl_state();
+    g_mock_procs[0] = (mock_proc_t){
+        .pid = 843, .info_count = 2, .shared_cache_slide = 0x10000000ULL,
+        .images = { "/Users/Shared/.devitrify/libDevitrify.dylib", "/Users/Shared/.devitrify/reload/DevitrifyCore.123.dylib" }
+    };
+    g_mock_proc_count = 1;
+    g_fake_apps = @[
+        make_app(843, @"/System/Library/CoreServices/Dock.app", NSApplicationActivationPolicyAccessory, @"com.apple.dock", @"/System/Library/CoreServices/Dock.app/Contents/MacOS/Dock", @"Dock"),
+    ];
+    DV_ASSERT_EQ(0, reload_main(2, argv_status));
+    DV_ASSERT_EQ(0, g_spawn_calls);
+    DV_ASSERT_EQ(0, g_ports_live);
+
+    close_tracked_lock_fd();
+}
+
 int main(void) {
     char tmpl[] = "/tmp/devitrify-test-reload-XXXXXX";
     if (!mkdtemp(tmpl)) {
@@ -2365,6 +2496,7 @@ int main(void) {
     DV_RUN_TEST(test_wait_for_store_index_and_purge_ordering);
     DV_RUN_TEST(test_siri_ai_restart_regressions);
     DV_RUN_TEST(test_menubar_agent_restart_regressions);
+    DV_RUN_TEST(test_login_dock_injection_regressions);
 
     close_tracked_lock_fd();
     if (saved_home[0]) {

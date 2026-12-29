@@ -608,10 +608,11 @@ static bool get_self_shared_cache_info(dv_shared_cache_info_t *out) {
     return true;
 }
 
-static int inspect_process_images_task(mach_port_t task, int *out_has_appkit, int *out_has_devitrify,
-                                       dv_shared_cache_info_t *out_sc) {
+static int inspect_process_images_task_ex(mach_port_t task, int *out_has_appkit, int *out_has_devitrify,
+                                          int *out_has_loader, dv_shared_cache_info_t *out_sc) {
     if (out_has_appkit) *out_has_appkit = 0;
     if (out_has_devitrify) *out_has_devitrify = 0;
+    if (out_has_loader) *out_has_loader = 0;
     if (out_sc) memset(out_sc, 0, sizeof(*out_sc));
 
     struct task_dyld_info dyld_info;
@@ -658,13 +659,23 @@ static int inspect_process_images_task(mach_port_t task, int *out_has_appkit, in
             if (out_has_devitrify && strstr(path, "DevitrifyCore")) {
                 *out_has_devitrify = 1;
             }
-            if ((!out_has_appkit || *out_has_appkit) && (!out_has_devitrify || *out_has_devitrify)) {
+            if (out_has_loader && strstr(path, "libDevitrify.dylib")) {
+                *out_has_loader = 1;
+            }
+            if ((!out_has_appkit || *out_has_appkit) &&
+                (!out_has_devitrify || *out_has_devitrify) &&
+                (!out_has_loader || *out_has_loader)) {
                 break;
             }
         }
     }
     free(arr);
     return ok;
+}
+
+static int inspect_process_images_task(mach_port_t task, int *out_has_appkit, int *out_has_devitrify,
+                                       dv_shared_cache_info_t *out_sc) {
+    return inspect_process_images_task_ex(task, out_has_appkit, out_has_devitrify, NULL, out_sc);
 }
 
 static void release_mach_port(mach_port_t *port_ptr) {
@@ -987,6 +998,82 @@ static void scan_or_inject_running_apps(const char *dylib_path, int do_inject, i
     }
 }
 
+// On login, launchd often spawns stock Dock.app before devitrify-agent exports
+// DYLD_INSERT_LIBRARIES. Because Dock does not link AppKit and needs startup-time
+// DYLD_INTERPOSE + early DockCore swizzling, scan_or_inject_running_apps skips it.
+// Inspect the running Dock process: if it lacks libDevitrify.dylib or DevitrifyCore
+// (and is not crash-bypassed), restart it once AFTER ensure_launchd_dyld_insert() and
+// restart_iconservicesagent_only() so launchd respawns Dock with the updated environment.
+// If Dock is already fully injected, leave it untouched to avoid any flicker.
+static void ensure_dock_injected(void) {
+    if (is_exe_bypassed(@"Dock")) {
+        return;
+    }
+    @autoreleasepool {
+#ifdef DEVITRIFY_TESTING
+        NSArray *apps = dv_rl_running_apps();
+#else
+        NSArray<NSRunningApplication *> *apps = [[NSWorkspace sharedWorkspace] runningApplications];
+#endif
+        pid_t self_pid = getpid();
+        bool needs_restart = false;
+        for (NSRunningApplication *app in apps) {
+            if (![app.bundleIdentifier isEqualToString:@"com.apple.dock"]) continue;
+            pid_t pid = app.processIdentifier;
+            if (pid <= 1 || pid == self_pid) continue;
+
+            mach_port_t task = MACH_PORT_NULL;
+            if (task_for_pid(mach_task_self(), pid, &task) != KERN_SUCCESS || task == MACH_PORT_NULL) {
+                continue;
+            }
+            int has_loader = 0, has_devitrify = 0;
+            int ok = inspect_process_images_task_ex(task, NULL, &has_devitrify, &has_loader, NULL);
+            release_mach_port(&task);
+            if (ok && (!has_loader || !has_devitrify)) {
+                needs_restart = true;
+                break;
+            }
+        }
+        if (needs_restart) {
+            const char *kill_dock[] = { "/usr/bin/killall", "Dock", NULL };
+            (void)spawn_cmd_no_dyld(kill_dock, true);
+        }
+    }
+}
+
+static void print_dock_status(void) {
+    @autoreleasepool {
+#ifdef DEVITRIFY_TESTING
+        NSArray *apps = dv_rl_running_apps();
+#else
+        NSArray<NSRunningApplication *> *apps = [[NSWorkspace sharedWorkspace] runningApplications];
+#endif
+        pid_t self_pid = getpid();
+        for (NSRunningApplication *app in apps) {
+            if (![app.bundleIdentifier isEqualToString:@"com.apple.dock"]) continue;
+            pid_t pid = app.processIdentifier;
+            if (pid <= 1 || pid == self_pid) continue;
+            mach_port_t task = MACH_PORT_NULL;
+            if (task_for_pid(mach_task_self(), pid, &task) != KERN_SUCCESS || task == MACH_PORT_NULL) {
+                printf("[Devitrify Status] Dock (pid %d): unable to inspect\n", (int)pid);
+                return;
+            }
+            int has_loader = 0, has_devitrify = 0;
+            int ok = inspect_process_images_task_ex(task, NULL, &has_devitrify, &has_loader, NULL);
+            release_mach_port(&task);
+            if (!ok) {
+                printf("[Devitrify Status] Dock (pid %d): unable to inspect\n", (int)pid);
+            } else if (has_loader && has_devitrify) {
+                printf("[Devitrify Status] Dock (pid %d): injected\n", (int)pid);
+            } else {
+                printf("[Devitrify Status] Dock (pid %d): NOT injected (loader=%d core=%d)\n",
+                       (int)pid, has_loader, has_devitrify);
+            }
+            return;
+        }
+    }
+}
+
 static void print_status(void) {
     if (is_safe_boot()) {
         printf("[Devitrify Status] Safe Mode active (kern.safeboot=1): all hooks automatically disabled.\n");
@@ -997,6 +1084,7 @@ static void print_status(void) {
     int injected = 0, uninjected = 0;
     scan_or_inject_running_apps(NULL, 0, &injected, &uninjected);
     printf("[Devitrify Status] Running GUI apps/services: %d injected, %d uninjected\n", injected, uninjected);
+    print_dock_status();
 
     DIR *d = opendir(BYPASS_DIR);
     if (d) {
@@ -1237,6 +1325,7 @@ int main(int argc, char **argv) {
         restart_menubar_agent();
         if (mode_login) {
             restart_iconservicesagent_only();
+            ensure_dock_injected();
             restart_siri_ai();
         } else {
             purge_and_refresh_icons();
